@@ -1,0 +1,371 @@
+# Workify code guide
+
+Workify is a Windows tray app built with Electron. It reads the prompts you sent to Claude Code and Cursor and the commits you made, groups them into work sessions, and turns each session into a Clockify time entry with project, task, tags and a description. It then tops the day up with "waiting for tasks". You review every entry before anything is sent. A second page, Tracker, adds entries by hand and lists what is already in Clockify.
+
+This guide explains how the code is put together. For a quick start, see the [README](../README.md).
+
+## Contents
+
+1. [Stack and commands](#stack-and-commands)
+2. [Project layout](#project-layout)
+3. [Architecture](#architecture)
+4. [How a day is planned](#how-a-day-is-planned)
+5. [Data sources](#data-sources)
+6. [Clockify integration](#clockify-integration)
+7. [AI descriptions (Gemini)](#ai-descriptions-gemini)
+8. [Main process](#main-process)
+9. [Renderer](#renderer)
+10. [Settings and stored data](#settings-and-stored-data)
+11. [Security](#security)
+12. [Testing and dev tools](#testing-and-dev-tools)
+13. [Building](#building)
+14. [Gotchas](#gotchas)
+
+---
+
+## Stack and commands
+
+| | |
+|---|---|
+| Runtime | Electron 45 (Chromium + Node 24) |
+| Language | Plain JavaScript (CommonJS in the main process, a classic script in the renderer). No build step, no framework. |
+| Runtime dependencies | None. SQLite comes from Node's built-in `node:sqlite`, HTTP from `fetch`. |
+| Dev dependencies | `electron`, `electron-builder` |
+
+```
+npm start        # run the app (development)
+npm test         # unit tests (node --test)
+npm run icons    # redraw assets/icon.png, tray.png, tray@2x.png
+npm run dist     # build the Windows installer into dist/
+node --env-file=.env scripts/dry-run.cjs 2026-12-03   # plan a day in the terminal, sends nothing
+```
+
+The first time it runs in development, the app copies `CLOCKIFY_API_KEY` and `GEMINI_API_KEY` from `.env` into its settings, but only while no Clockify key is saved.
+
+## Project layout
+
+```
+src/
+  core/                 Logic with no Electron dependency (testable with plain Node)
+    defaults.js         Default settings
+    shared.js           Date/time helpers shared with the renderer (UMD: require() or <script>)
+    util.js             Paths, secret redaction, tokenising, deepMerge
+    clockify.js         Clockify REST client, catalog loading, entry mapping
+    collectors/
+      claude.js         Claude Code transcripts -> events
+      cursor.js         Cursor chat database -> events
+      git.js            git log -> events; repository root lookup
+    sessions.js         Events -> work sessions
+    match.js            Project suggestion, task guess, fallback description
+    planner.js          Builds a day's drafts; sends drafts to Clockify
+    ai.js               Gemini descriptions and task picking
+    detect.js           Folders used recently (for Settings)
+  main/
+    main.js             Electron main process: window, tray, IPC, reminder, startup
+    preload.js          contextBridge API exposed to the renderer as `api`
+    store.js            settings.json (encrypted keys) and ledger.json
+  renderer/
+    index.html          Shell: top bar, tabs, <main>, toast
+    app.js              The whole UI: state, views, components
+    styles.css          All styles
+scripts/
+  dry-run.cjs           Plan a day from the terminal
+  clockify-list.mjs     Print workspaces, projects and tasks
+  make-icons.cjs        Draws the icons with a tiny PNG encoder
+test/core.test.js       Unit tests
+assets/                 icon.png (256 px), tray.png (16 px), tray@2x.png (32 px)
+```
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Renderer["Renderer (sandboxed)"]
+    UI["app.js<br/>Day · Tracker · Settings"]
+  end
+  subgraph Main["Main process"]
+    IPC["main.js<br/>IPC handlers, tray, reminder"]
+    Store["store.js<br/>settings.json, ledger.json"]
+    Core["core/<br/>planner, collectors, sessions,<br/>clockify, ai"]
+  end
+  UI -- "window.api (preload.js)" --> IPC
+  IPC --> Store
+  IPC --> Core
+  Core --> Claude[("~/.claude/projects")]
+  Core --> Cursor[("Cursor state.vscdb")]
+  Core --> Git[("git repositories")]
+  Core --> Clockify(["Clockify API"])
+  Core --> Gemini(["Gemini API"])
+```
+
+All file access, network calls and secrets stay in the main process. The renderer only calls the functions in `preload.js`, and it never receives the API keys.
+
+### IPC channels
+
+| Channel | Preload function | Does |
+|---|---|---|
+| `settings:get` | `getSettings()` | Settings without the keys, plus `hasClockifyKey` / `hasAiKey` |
+| `settings:save` | `saveSettings(s)` | Saves; an empty key field means "keep the saved key" |
+| `catalog:get` | `getCatalog(refresh)` | User, workspaces, projects with tasks, tags, recent entries (cached) |
+| `plan:day` | `planDay(date)` | Builds the drafts for a logical day |
+| `plan:describe` | `describe(drafts)` | Gemini descriptions and task picks → `{ model, results }` |
+| `plan:push` | `push(drafts)` | Creates the entries in Clockify and records them in the ledger |
+| `entries:list` | `listEntries(page, size)` | One page of your Clockify entries, newest first |
+| `entries:create` | `createEntry(entry)` | Creates one manual entry |
+| `entries:delete` | `deleteEntry(id)` | Deletes an entry in Clockify |
+| `folders:detect` | `detectFolders()` | Folders used in Claude Code / Cursor in the last 30 days, with a suggested project |
+| `folders:pick` | `pickFolder()` | Native folder dialog |
+| `nav` (main → renderer) | `onNavigate(cb)` | Opens today's Day page, used by the tray menu and the reminder |
+
+## How a day is planned
+
+`planner.planDay({ date, settings, catalog, clockify, ledger })` in `src/core/planner.js`:
+
+```
+window      dayWindow(date, startHour)            05:00 → 05:00 next day by default
+   │
+collect     claude + cursor events in the window   { time, source, kind: prompt|activity, text, cwd }
+            git commits of every repo involved     { time, source: 'git', kind: 'commit', text, hash, cwd }
+   │
+resolve     cwd → project folder                    deepest folder mapping, else git root, else cwd
+            excluded folders dropped                mapping.ignore === true (covers everything inside)
+            mergeSubfolders()                       a non-git subfolder joins the outer folder of the same day
+   │
+sessions    buildSessions()                         see the rules below
+   │
+drafts      one draft per session                   project, task, tags, billable, fallback description
+            existing Clockify entries of the day    a draft ≥ 50 % covered by them, or in the ledger, is unticked
+            waiting draft                           placeWaiting() fills up to the target
+```
+
+### Session rules (`sessions.js`)
+
+All values come from `settings.sessions` and can be changed in Settings.
+
+- Events of one project folder are sorted by time. A pause longer than **45 min** (`gapMinutes`) starts a new session.
+- Start = first event − **10 min** (`leadMinutes`), or − **30 min** if the first event is a commit (`commitLeadMinutes`), then rounded down to 5 minutes.
+- End = last event + **10 min** (`tailMinutes`), then rounded up to 5 minutes. A session is at least **15 min** long (`minMinutes`).
+- Sessions are clipped to the day window.
+- Sessions of different projects never overlap: a later session starts where the earlier one ends. If less than 15 minutes would remain, it is dropped and reported as a warning.
+- "Activity" events (Claude replying or running tools) extend sessions like prompts do, but carry no text.
+
+### Draft fields
+
+| Field | Meaning |
+|---|---|
+| `id` | `projectKey|start` for work, `waiting|date` for waiting. Also the ledger key. |
+| `kind` | `work` or `waiting` |
+| `projectPath`, `folderName` | The project folder |
+| `start`, `end` | Epoch milliseconds |
+| `projectId`, `taskId` | Clockify ids. From a folder mapping, else a suggestion (`suggested: true`). |
+| `autoTask` | `true` when no mapping fixes the task, so the AI or guess may pick it |
+| `billable` | Copied from the Clockify project, as Clockify does |
+| `tagIds` | `settings.tags.work`, or `settings.tags.waiting` for the waiting draft |
+| `mapped` | The folder has a mapping |
+| `selected`, `note` | Ticked or not, and why not |
+| `evidence` | `{ prompts: [{time, source, text}], commits: [{time, hash, text}], activity }`. Text is redacted and cut to one line. |
+
+The renderer adds UI flags: `userEdited` (description typed by hand, AI leaves it alone), `ai`, `manual` (waiting times edited by hand), `userUnchecked`.
+
+### Choosing project, task and description (`match.js`)
+
+- **Project suggestion:** the folder name is split into tokens and matched against project names. Projects you logged to recently rank higher. With no match the draft starts unticked as a "New folder".
+- **Task guess (no AI):** task-name tokens are matched against the prompt and commit text, with URLs and paths removed first. With no match it takes the task you used most recently in that project, then a task called "General".
+- **Fallback description:** the commit subjects joined with `;`, else the first line of the first prompt.
+
+### Waiting for tasks (`shared.placeWaiting`)
+
+```
+need = target − (ticked work + entries already in Clockify)     rounded to the minute; none if < 5 min
+start = end of the latest block                                 (or the usual start time if there are none)
+if start + need passes the end of the day → end at the earliest block's start instead
+```
+
+The renderer runs the same function (`recalcWaiting`) on every change: tick, time, duration or target. Once you edit the waiting times by hand it stops moving.
+
+### Sending
+
+`pushDrafts()` sends the ticked drafts one by one with `entryBody()`, which checks that there is a project and that end > start. The ids that succeed go into `ledger.json`. Before sending, the renderer refuses ticked drafts that have no project or end before they start, and its confirmation dialog warns about entries that overlap.
+
+## Data sources
+
+### Claude Code (`collectors/claude.js`)
+
+- Files: `~/.claude/projects/<encoded path>/<session>.jsonl`, or under `CLAUDE_CONFIG_DIR` if it is set. Only files changed since the start of the window are read, streamed line by line.
+- Each line's timestamp is cut out of the raw text before `JSON.parse`. Lines can be megabytes of tool output, so this is the main speed-up.
+- **Prompt:** `type: "user"`, `message.role: "user"`, not `isSidechain`, `isMeta` or `isCompactSummary`, has text and no `tool_result`, and does not start with slash-command or system markers (`<command-`, `<system-reminder`, "This session is being continued…", and others).
+- **Activity:** every other user/assistant line, at most one per minute per file.
+- `cwd` comes from the line itself. Git Bash spellings like `/c/Projects/x` are normalised to `C:\Projects\x`.
+- Claude Code deletes transcripts older than 30 days by default, so older days have no prompts.
+
+### Cursor (`collectors/cursor.js`)
+
+The global database `%APPDATA%\Cursor\User\globalStorage\state.vscdb` can be several GB. It is opened read-only, and only indexed lookups are used.
+
+| Where | What |
+|---|---|
+| `composerHeaders` table | One row per chat: `composerId`, `workspaceId`, `createdAt`, `lastUpdatedAt`, `value` (JSON with `workspaceIdentifier.uri.fsPath` and `trackedGitRepos`) |
+| `cursorDiskKV` key `composerData:<id>` | The chat. `fullConversationHeadersOnly[]` has `{ bubbleId, type (1 = user, 2 = AI), createdAt, grouping.textPreview }` |
+| `cursorDiskKV` key `bubbleId:<chatId>:<bubbleId>` | One full message, read only when a header lacks its text or time |
+| `workspaceStorage/<id>/workspace.json` | Folder of a workspace id, as a last resort |
+
+Older Cursor versions have no `composerHeaders` table and keep `conversation[]` inside the chat. Both shapes are handled.
+
+### Git (`collectors/git.js`)
+
+- Repositories: the git roots of every folder used that day, plus every mapped folder that is not excluded.
+- `gitTop(dir)` runs `git rev-parse --path-format=absolute --show-toplevel --git-common-dir`. A worktree resolves to its main repository. Results are cached.
+- `git log --all --no-merges --since/--until` (widened by a day) `--pretty=%H %at %ae %s`. Commits are then filtered by author time inside the window and by author email (`settings.authorEmails` plus the repository's `user.email`). The same commit on several branches (same author time and subject) counts once.
+- Every git call uses `windowsHide: true`, so no console windows flash.
+
+## Clockify integration
+
+`src/core/clockify.js`, base URL `https://api.clockify.me/api/v1` (configurable), header `X-Api-Key`.
+
+| Call | Used for |
+|---|---|
+| `GET /user` | User id, name, active workspace, `settings.weekStart` |
+| `GET /workspaces` | Workspace list |
+| `GET /workspaces/{ws}/projects?archived=false&hydrated=true` | Projects with their tasks |
+| `GET /workspaces/{ws}/tags?archived=false` | Tags |
+| `GET /workspaces/{ws}/user/{uid}/time-entries?page-size=60` | Recent entries: style examples, usage ranking, default tags |
+| `GET …/time-entries?start=…&end=…` | Entries already logged on the planned day |
+| `GET …/time-entries?hydrated=true&page=…&page-size=50` | Tracker history, with project, task and tag names |
+| `POST /workspaces/{ws}/time-entries` | Create an entry |
+| `DELETE /workspaces/{ws}/time-entries/{id}` | Delete an entry (Tracker) |
+
+- Lists are paged with `page` and `page-size=200` until a short page comes back.
+- Timestamps are sent as `yyyy-MM-ddTHH:mm:ssZ`, without milliseconds (`iso()`).
+- **Retries (`send`)**: GET retries up to 3 times on network errors, 429 and 5xx. POST and DELETE retry only on 429, or when the connection failed before the request was sent, so an entry is never created twice.
+- **Catalog (`loadCatalog`)**: `{ user: {id, name, weekStart}, workspaces, workspaceId, projects: [{id, name, color, billable, tasks: [{id, name, status}]}], tags, recent, fetchedAt }`. The main process caches it. On first load it also fills in the workspace, the waiting task (the first active task matching `/waiting/i`) and the default tags (`inferDefaultTags`: the most common tag set on your recent work and waiting entries).
+- `toEntry()` turns a hydrated entry into `{ id, start, end, running, description, projectId, projectName, projectColor, taskId, taskName, tagIds, tagNames, billable }`.
+
+## AI descriptions (Gemini)
+
+`src/core/ai.js`.
+
+- Request: `POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`, header `x-goog-api-key`, `responseMimeType: application/json`, `temperature: 0.2`. One request covers all the work drafts of a day.
+- Per session it sends the project name, minutes, up to 25 prompt texts (220 characters each, already redacted), up to 25 commit subjects, and the list of active tasks when the task is not fixed by a mapping. It also sends up to 15 of your recent descriptions as style examples.
+- Answer: `[{ i, description, taskId|null }]`. A `taskId` not in that session's task list is ignored.
+- **Models**: `settings.ai.model` (default `gemini-flash-latest`), then `settings.ai.fallbackModel` (default `gemini-flash-lite-latest`). Each model gets 2 attempts 1.5 s apart. A busy model, a rate limit, a network error or an unreadable answer moves on to the next model; 404 skips the model at once. 400, 401 and 403 stop right away.
+- The renderer tells you when the fallback model wrote the descriptions, and never overwrites a description you typed.
+
+## Main process
+
+`src/main/main.js`, in startup order:
+
+1. `--lang=en-GB`, so dates and numbers are formatted the British way.
+2. `migrateOldDataFolder()`: the app used to be called Worklog. It moves `%APPDATA%\Worklog` to `%APPDATA%\Workify` once, as a whole folder, because the encrypted keys depend on the `Local State` file next to them. Electron creates the new folder empty at startup, so it is removed first, and only if still empty. If the move fails, the old folder is used.
+3. Single-instance lock. A second launch focuses the existing window.
+4. On ready: load the settings (decrypting the keys), import `.env` in development, apply "start with Windows" (installed app only), register IPC, create the window (hidden with `--hidden`), create the tray, start the reminder timer.
+
+**Window and tray**: closing the window hides it; Quit is in the tray menu. The first time it hides, a balloon says it is still running.
+
+**Reminder**: checked every 30 s. It fires once per logical day, within an hour after `settings.reminder.time`, and only if nothing was sent to Clockify that day. Clicking the notification opens today.
+
+## Renderer
+
+`src/renderer/app.js` is one classic script with no framework. `api` is the preload bridge (a global, so it must not be redeclared), and `Shared` is `core/shared.js`, loaded with a `<script>` tag.
+
+### State and rendering
+
+```js
+state = {
+  tab,                   // 'day' | 'tracker' | 'settings'
+  settings, catalog,     // from the main process
+  date, plan, target,    // Day page
+  loading, busy, open,   // spinners, 'ai' / 'push', expanded evidence rows
+  form, detected,        // Settings form being edited, detected folders
+  pickers,               // open state of popovers, by key
+  tracker: { form, entries, page, hasMore, loading, error, adding },
+}
+```
+
+- `render()` rebuilds `<main>` from `state` and keeps the scroll position. Then it resizes the description textareas.
+- Text inputs only update `state` while you type (`oninput`) and re-render on `change`, so typing is never interrupted.
+- `renderTrackerList()` replaces only `#tracker-list`, so loading history never disturbs the entry bar.
+- `loadDay()` uses a request counter, so an older plan that arrives late is ignored.
+- `document.body.dataset.ready = '1'` marks the first complete render (used by the screenshot mode).
+
+### Building blocks
+
+| Function | What it is |
+|---|---|
+| `h(tag, props, ...children)` | Creates DOM elements. Strings become text nodes (never HTML). Children are added before props, so `<select value>` works. |
+| `timeIn`, `parseHHMM` | 24-hour time field that accepts `9`, `930`, `9:30` |
+| `durIn`, `Shared.parseDuration` | Duration field that accepts `1:30`, `1.5`, `1,5`, `90m`, `1h30`. A bare number up to 24 means hours. |
+| `tagPicker(ids)` | `<details>` multi-select that edits the ids array in place |
+| `datePickerFor(key, value, onPick, {max, today})` | Calendar popover. The week starts as in your Clockify profile. |
+| `projectPicker(key, sel, onChange)` | Clockify-style popover with search, project colours and expandable tasks |
+| `projectSelect`, `taskSelect` | Plain selects used in tables and Settings |
+| `toast(msg, kind)` | Bottom-right message |
+
+Popovers stop click propagation. A document-level click or Escape closes any open popover (`closePopovers`).
+
+### Views
+
+- **Day** (`renderDay`): header with date navigation, summary (work, waiting, already in Clockify, total, and a target band for the min–max range), warnings, the drafts table (colour edge per project, time / duration, project / task, description textarea, tags, evidence), entries already in Clockify, and a sticky action bar ("Write descriptions with AI", "Send").
+- **Tracker** (`renderTracker`): the manual entry bar (description, project picker, tags, start–end, date, duration, Add), then history grouped by week and day with totals, "Use again" and delete on each row, and Newer / Older paging (50 per page). An end time before the start means the next day.
+- **Settings** (`renderSettings`): Clockify, waiting task, tags, your day, session rules, sources, project folders (mapping table and detection), excluded folders, Gemini, reminder and startup. It edits `state.form` and saves on "Save settings".
+
+## Settings and stored data
+
+Stored in `%APPDATA%\Workify\`:
+
+| File | Content |
+|---|---|
+| `settings.json` | `defaults.js` deep-merged with your changes. `clockify.apiKey` and `ai.apiKey` are stored as `enc:<base64>` (Electron `safeStorage`, Windows DPAPI), or `raw:` if encryption is unavailable. |
+| `ledger.json` | `{ draftId: { clockifyId, at } }` for every draft sent, so a day is not sent twice |
+
+Main settings groups (see `src/core/defaults.js`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `day.startHour` | `5` | A logical day runs 05:00 → 05:00 |
+| `day.targetHours` / `minHours` / `maxHours` | `7.25` / `7` / `7.5` | Waiting fills up to the target; the total is coloured against the range |
+| `day.workStart` | `10:00` | Where waiting goes on a day with no work |
+| `sessions.*` | 45 / 10 / 30 / 10 / 15 / 5 | Gap, lead, commit lead, tail, minimum, rounding (minutes) |
+| `waiting` | learned | Project, task and description of the filler entry |
+| `tags.work` / `tags.waiting` | learned | Default tags; `learned` stops re-learning |
+| `mappings[]` | `[]` | `{ path, projectId, taskId ('' = automatic), ignore }`. `ignore: true` means an excluded folder. |
+| `sources` | all on | Claude Code, Cursor, git |
+| `authorEmails` | `[]` | Extra commit emails besides each repository's `user.email` |
+| `ai` | on | Enabled, auto-describe, key, model, fallback model |
+| `reminder` | `18:00` | End-of-day notification |
+
+## Security
+
+- The renderer runs with `contextIsolation: true`, `sandbox: true` and `nodeIntegration: false`. The CSP is `default-src 'self'`, with no inline scripts or styles.
+- All dynamic text, including prompts, goes into the DOM as text nodes. `innerHTML` is never used.
+- API keys stay in the main process. `settings:get` blanks them, and the renderer sends an empty field to mean "unchanged".
+- Before prompt text is stored, shown or sent to Gemini, `redact()` removes things that look like secrets: provider key prefixes, JWTs, long hex or base64 strings, and `password=` / `token:` pairs.
+- External links open in the browser only when they are `https:`. The app never opens new windows.
+
+## Testing and dev tools
+
+- `npm test` runs `test/core.test.js`: session building, waiting placement, day boundaries, duration parsing, redaction, path normalisation, tag learning, subfolder merging, folder exclusion and settings merging. The tests touch no network and no real data.
+- `scripts/dry-run.cjs <date>` prints the plan of a day from your real data, with no UI. It sends nothing.
+- **Screenshot mode** for checking the UI without clicking:
+
+  ```powershell
+  $env:WORKIFY_SNAPSHOT = "C:\path\shot.png"   # save a PNG once the page is ready, then quit
+  $env:WORKIFY_DATE = "2026-12-09"             # optional: day to open
+  $env:WORKIFY_TAB = "tracker"                 # optional: day | tracker | settings
+  $env:WORKIFY_EVAL = "document.title"         # optional: run JS before the shot and print the result
+  npx electron .
+  ```
+
+  It waits up to 60 s for `data-ready`, forwards renderer console messages, and never creates the tray. The window is visible while it runs.
+
+## Building
+
+`npm run dist` uses electron-builder (NSIS, x64) and produces `dist/Workify Setup <version>.exe`. The package contains `src/`, `assets/` and `package.json`. There are no native modules to rebuild. The installer is not code-signed, so Windows SmartScreen asks for confirmation ("More info → Run anyway").
+
+## Gotchas
+
+- **Clockify tasks**: `GET /projects/{id}/tasks` returns 403 for non-admin members. Use `projects?hydrated=true`, which embeds the tasks.
+- **Time inputs**: `<input type="time">` follows the Windows clock format (often AM/PM) whatever the app language, so the app uses its own 24-hour text fields.
+- **safeStorage**: Electron 45 deprecates the synchronous `safeStorage` calls. `store.js` uses the `…Async` versions.
+- **Renderer globals**: `contextBridge` defines `api` on `window`. Declaring `const api` in `app.js` throws "Identifier 'api' has already been declared".
+- **Overlaps**: hand-edited durations can overlap. The Day page marks them and warns before sending, but does not block, because Clockify accepts overlapping entries.
+- **Logical day vs calendar day**: the Day page uses the 05:00 logical day. The Tracker page and its history use calendar dates, as Clockify does.
