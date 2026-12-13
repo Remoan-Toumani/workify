@@ -46,11 +46,22 @@ const STOP_WORDS = new Set([
   'folder', 'docs', 'documentation', 'next', 'nextjs', 'react', 'version', 'v1', 'v2', 'v3', 'fe', 'be',
 ]);
 
-function tokens(text) {
+function tokens(text, stop = STOP_WORDS) {
   return String(text || '')
     .toLowerCase()
     .split(/[^a-z0-9؀-ۿ]+/)
-    .filter((t) => t.length >= 3 && !STOP_WORDS.has(t));
+    .filter((t) => t.length >= 3 && !stop.has(t));
+}
+
+// The folders some changed files are in, most changed first, like "src/app/projects".
+// Files at the top of the repository say nothing about the area, so they are left out.
+function areasOf(files, max = 6) {
+  const count = new Map();
+  for (const f of files || []) {
+    const dir = path.posix.dirname(String(f).trim().replace(/\\/g, '/'));
+    if (dir && dir !== '.' && dir !== '/') count.set(dir, (count.get(dir) || 0) + 1);
+  }
+  return [...count].sort((a, b) => b[1] - a[1]).slice(0, max).map(([d]) => oneLine(d, 120));
 }
 
 function deepMerge(base, over) {
@@ -64,4 +75,4 @@ function deepMerge(base, over) {
   return over === undefined ? base : over;
 }
 
-module.exports = { normPath, pathKey, isUnder, redact, oneLine, tokens, deepMerge };
+module.exports = { normPath, pathKey, isUnder, redact, oneLine, tokens, areasOf, deepMerge };

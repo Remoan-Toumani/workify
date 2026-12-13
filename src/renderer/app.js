@@ -21,7 +21,7 @@ const state = {
   detected: null,
   req: 0,
   pickers: {}, // open state of popovers (date pickers, project picker), by key
-  tracker: { form: null, entries: null, page: 1, hasMore: false, loading: false, error: '', adding: false },
+  tracker: { form: null, entries: null, page: 1, hasMore: false, loading: false, refreshing: false, error: '', adding: false },
 };
 
 // ---------- DOM helpers ----------
@@ -1006,6 +1006,19 @@ async function loadEntries(page) {
   renderTrackerList();
 }
 
+// Fetches projects, tasks and tags again, then the page of entries you are on, for changes made
+// in Clockify itself. The Day page keeps its plan; it has its own Scan again.
+async function refreshTracker() {
+  const t = state.tracker;
+  if (t.loading || t.refreshing) return;
+  t.refreshing = true;
+  render();
+  await loadCatalog(true);
+  if (state.catalog) await loadEntries(t.page);
+  t.refreshing = false;
+  render();
+}
+
 // Re-renders only the list, so typing in the entry bar is not interrupted.
 function renderTrackerList() {
   if (state.tab !== 'tracker') return;
@@ -1084,7 +1097,7 @@ function entryRow(e) {
 
 function trackerList() {
   const t = state.tracker;
-  const wrap = h('div', { id: 'tracker-list', class: t.loading && t.entries ? 'is-loading' : '' });
+  const wrap = h('div', { id: 'tracker-list', class: (t.loading || t.refreshing) && t.entries ? 'is-loading' : '' });
   if (t.error) {
     wrap.append(card('Could not load your entries', t.error, h('button', { class: 'btn', onclick: () => loadEntries(t.page) }, 'Try again')));
     return wrap;
@@ -1125,9 +1138,14 @@ function trackerList() {
 }
 
 function renderTracker(main) {
+  const t = state.tracker;
   main.append(h('div', { class: 'tracker-head' },
     h('h1', null, 'Time tracker'),
-    h('span', { class: 'muted' }, 'Add an entry by hand, or look back at what is in Clockify.')));
+    h('span', { class: 'muted' }, 'Add an entry by hand, or look back at what is in Clockify.'),
+    state.settings.hasClockifyKey
+      ? h('button', { class: 'btn', disabled: t.refreshing, title: 'Fetch your entries, projects, tasks and tags from Clockify again', onclick: refreshTracker },
+        t.refreshing ? 'Refreshing…' : '↻ Refresh')
+      : null));
   if (!state.settings.hasClockifyKey || !state.catalog) {
     main.append(card('Connect Clockify', state.catalogError || 'Add your Clockify API key in Settings to get started.',
       h('button', { class: 'btn primary', onclick: () => openSettings() }, 'Open Settings')));

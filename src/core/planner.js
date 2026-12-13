@@ -8,7 +8,7 @@ const { suggestProject, guessTask, fallbackDescription } = require('./match');
 const { groupByCommits, layoutGroups, evidenceItems, toEvidence } = require('./split');
 const { iso } = require('./clockify');
 const S = require('./shared');
-const { normPath, pathKey, isUnder, redact, oneLine } = require('./util');
+const { normPath, pathKey, isUnder, redact, oneLine, areasOf } = require('./util');
 
 // Maps a working directory to its project folder: the deepest configured mapping that
 // contains it, otherwise the git repository root, otherwise the directory itself.
@@ -82,6 +82,13 @@ async function collectEvents({ window, settings, warnings }) {
   return { events, counts };
 }
 
+// Optional evidence fields (the folders a commit or a prompt's edits touched, the branch)
+// are left off when empty, to keep drafts small.
+function withExtras(item, extras) {
+  for (const [k, v] of Object.entries(extras)) if (v && v.length) item[k] = v;
+  return item;
+}
+
 function toDraft(session, resolve, catalog, projectsById, tagIds) {
   const { mapping } = resolve(session.project);
   const prompts = session.events.filter((e) => e.kind === 'prompt');
@@ -106,8 +113,8 @@ function toDraft(session, resolve, catalog, projectsById, tagIds) {
     selected: true,
     note: '',
     evidence: {
-      prompts: prompts.map((e) => ({ time: e.time, source: e.source, text: oneLine(redact(e.text), 300) })),
-      commits: commits.map((e) => ({ time: e.time, hash: e.hash, text: oneLine(redact(e.text), 200) })),
+      prompts: prompts.map((e) => withExtras({ time: e.time, source: e.source, text: oneLine(redact(e.text), 300) }, { areas: areasOf(e.files, 4), branch: e.branch })),
+      commits: commits.map((e) => withExtras({ time: e.time, hash: e.hash, text: oneLine(redact(e.text), 200) }, { areas: e.areas })),
       activity: session.events.length - prompts.length - commits.length,
     },
   };

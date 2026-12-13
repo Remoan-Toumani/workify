@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
+const { isUnder } = require('../util');
 
 // Claude Code keeps one JSONL transcript per session under ~/.claude/projects/<encoded-path>/.
 function claudeProjectsDir() {
@@ -25,6 +26,17 @@ function extractText(content) {
   };
 }
 
+// Files Claude edited in one reply, relative to the project folder. Files outside it are left out.
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+function editedFiles(o) {
+  const content = o.message && Array.isArray(o.message.content) ? o.message.content : [];
+  return content
+    .filter((c) => c && c.type === 'tool_use' && EDIT_TOOLS.has(c.name) && c.input)
+    .map((c) => c.input.file_path || c.input.notebook_path)
+    .filter((f) => typeof f === 'string' && isUnder(f, o.cwd))
+    .map((f) => path.relative(o.cwd, f).replace(/\\/g, '/'));
+}
+
 function recentTranscripts(root, sinceMs) {
   const files = [];
   if (!fs.existsSync(root)) return files;
@@ -44,6 +56,7 @@ function recentTranscripts(root, sinceMs) {
 async function readTranscript(file, from, to, out) {
   const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
   const seenMinute = new Set();
+  let lastPrompt = null; // the edits Claude makes belong to the prompt they answer
   for await (const line of rl) {
     // Lines can be huge (tool output): check the time before parsing the JSON.
     const at = line.indexOf('"timestamp":"');
@@ -59,12 +72,15 @@ async function readTranscript(file, from, to, out) {
       const { text, toolResult } = extractText(o.message.content);
       const t = text.trim();
       if (!toolResult && t) {
+        lastPrompt = null;
         if (!SKIP_PREFIXES.some((p) => t.startsWith(p))) {
-          out.push({ time, source: 'claude', kind: 'prompt', text: t, cwd: o.cwd, branch: o.gitBranch || '' });
+          lastPrompt = { time, source: 'claude', kind: 'prompt', text: t, cwd: o.cwd, branch: o.gitBranch || '', files: [] };
+          out.push(lastPrompt);
         }
         continue;
       }
     }
+    if (o.type === 'assistant' && lastPrompt && lastPrompt.files.length < 200) lastPrompt.files.push(...editedFiles(o));
     // Anything else Claude did (replies, tool calls) counts as activity, at most once a minute.
     if (o.type === 'user' || o.type === 'assistant') {
       const k = Math.floor(time / 60000);

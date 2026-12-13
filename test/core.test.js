@@ -301,3 +301,121 @@ test('merging entries asks the AI for one description from their descriptions an
     global.fetch = realFetch;
   }
 });
+
+// ---------- picking the task ----------
+
+test('changed files become the folders they are in, most changed first', () => {
+  const { areasOf } = require('../src/core/util');
+  assert.deepStrictEqual(areasOf(['src/web-content/a.ts', 'package.json', 'src/projects/zone/b.ts', 'src/web-content/c.ts', 'src\\projects\\zone\\d.ts', 'src/web-content/e.ts']),
+    ['src/web-content', 'src/projects/zone']);
+  assert.deepStrictEqual(areasOf([]), []);
+});
+
+test('each commit carries the folders it changed', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const path = require('path');
+  const { execFileSync } = require('child_process');
+  const { collectGit } = require('../src/core/collectors/git');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workify-git-'));
+  const run = (...args) => execFileSync('git', args, { cwd: dir, windowsHide: true, stdio: 'pipe' });
+  try {
+    run('init', '-q');
+    run('config', 'user.email', 'dev@example.com');
+    run('config', 'user.name', 'Dev');
+    fs.mkdirSync(path.join(dir, 'src', 'web-content'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'src', 'projects'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'web-content', 'banner.ts'), 'a');
+    fs.writeFileSync(path.join(dir, 'README.md'), 'a');
+    run('add', '.');
+    run('commit', '-q', '-m', 'feat(web-content): banner');
+    fs.writeFileSync(path.join(dir, 'src', 'projects', 'leads.ts'), 'b');
+    run('add', '.');
+    run('commit', '-q', '-m', 'feat(projects): leads column');
+    const now = Date.now();
+    const { events, warnings } = await collectGit({ repos: [dir], from: now - 3600e3, to: now + 60e3 });
+    assert.deepStrictEqual(warnings, []);
+    const byText = Object.fromEntries(events.map((e) => [e.text, e.areas]));
+    assert.deepStrictEqual(byText, { 'feat(web-content): banner': ['src/web-content'], 'feat(projects): leads column': ['src/projects'] });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a prompt carries the files Claude Code edited answering it', async () => {
+  const os = require('os');
+  const fs = require('fs');
+  const path = require('path');
+  const { collectClaude } = require('../src/core/collectors/claude');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workify-claude-'));
+  const cwd = path.join(root, 'repo');
+  const at = (s) => new Date(Date.now() - 600e3 + s * 1000).toISOString();
+  const line = (o) => JSON.stringify(o);
+  const edit = (s, file) => line({ type: 'assistant', timestamp: at(s), cwd, message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: file } }] } });
+  try {
+    fs.mkdirSync(path.join(root, 'proj'));
+    fs.writeFileSync(path.join(root, 'proj', 's.jsonl'), [
+      line({ type: 'user', timestamp: at(0), cwd, gitBranch: 'feature/web-banner', message: { role: 'user', content: 'move the banner' } }),
+      edit(5, path.join(cwd, 'src', 'web-content', 'banner.ts')),
+      edit(6, path.join(os.tmpdir(), 'outside.txt')),
+      line({ type: 'user', timestamp: at(9), cwd, message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] } }),
+      edit(10, path.join(cwd, 'src', 'web-content', 'styles.css')),
+      line({ type: 'user', timestamp: at(20), cwd, message: { role: 'user', content: 'now the leads column' } }),
+      edit(25, path.join(cwd, 'src', 'projects', 'leads.ts')),
+    ].join('\n'));
+    const out = await collectClaude({ from: Date.now() - 3600e3, to: Date.now() + 60e3, root });
+    const prompts = out.filter((e) => e.kind === 'prompt');
+    assert.deepStrictEqual(prompts.map((p) => [p.text, p.branch, p.files]), [
+      ['move the banner', 'feature/web-banner', ['src/web-content/banner.ts', 'src/web-content/styles.css']],
+      ['now the leads column', '', ['src/projects/leads.ts']],
+    ]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the AI gets what each task covers, the folders and the branch', async () => {
+  const { describeDrafts } = require('../src/core/ai');
+  const evidence = {
+    prompts: [{ time: hm(10, 0), source: 'claude', text: 'move the banner', areas: ['src/web-content'], branch: 'feature/web-banner' }],
+    commits: [{ time: hm(10, 30), hash: 'abc1234', text: 'feat: banner', areas: ['src/web-content'] }],
+    activity: 0,
+  };
+  const draft = { id: 'k|2', sessionId: 'k|2', kind: 'work', split: false, start: hm(9, 50), end: hm(10, 40), projectId: 'p1', autoTask: true, taskId: '', folderName: 'fe', evidence };
+  const catalog = {
+    projects: [{ id: 'p1', name: 'KeyFinder', tasks: [{ id: 't1', name: 'Projects', status: 'ACTIVE' }, { id: 't2', name: 'Web content', status: 'ACTIVE' }] }],
+    recent: [
+      { projectId: 'p1', taskId: 't2', description: 'Home page banner slider', billable: true },
+      { projectId: 'p1', taskId: 't2', description: 'Home page banner slider', billable: true },
+      { projectId: 'p1', taskId: 't1', description: 'Related leads column', billable: true },
+    ],
+  };
+  const realFetch = global.fetch;
+  let sent = '';
+  global.fetch = async (_url, req) => {
+    sent = JSON.parse(req.body).contents[0].parts[0].text;
+    const answer = [{ session: 0, pieces: [{ items: [0, 1], description: 'Move the home banner', taskId: 't2' }] }];
+    return { ok: true, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(answer) }] } }] }) };
+  };
+  try {
+    const { results } = await describeDrafts({ drafts: [draft], catalog, settings: { ai: { enabled: true, apiKey: 'test', model: 'm' }, sessions: opts } });
+    assert.strictEqual(results[0].parts[0].taskId, 't2');
+    const session = JSON.parse(sent.slice(sent.indexOf('Sessions:') + 'Sessions:'.length))[0];
+    assert.deepStrictEqual(session.tasks, [
+      { id: 't1', name: 'Projects', examples: ['Related leads column'] },
+      { id: 't2', name: 'Web content', examples: ['Home page banner slider'] },
+    ]);
+    assert.deepStrictEqual(session.branches, ['feature/web-banner']);
+    assert.deepStrictEqual(session.items.map((x) => x.areas), [['src/web-content'], ['src/web-content']]);
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+test('without AI, the folders the work changed help pick the task', () => {
+  const { guessTask } = require('../src/core/match');
+  const project = { id: 'p1', tasks: [{ id: 't1', name: 'Projects', status: 'ACTIVE' }, { id: 't2', name: 'Web content', status: 'ACTIVE' }] };
+  const draft = (areas) => ({ evidence: { prompts: [{ text: 'move it a bit to the left', areas }], commits: [] } });
+  assert.strictEqual(guessTask(draft(['src/app/web-content/banner']), project), 't2');
+  assert.strictEqual(guessTask(draft(['src/app/projects/leads']), project), 't1');
+});

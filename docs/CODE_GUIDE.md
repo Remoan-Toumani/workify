@@ -185,14 +185,14 @@ Git's own stash commits (`index on …`, `untracked files on …`, `WIP on …`)
 | `mapped` | The folder has a mapping |
 | `selected`, `note` | Ticked or not, and why not |
 | `inClockify` | Already sent (ledger) or ≥ 50 % covered by entries in Clockify |
-| `evidence` | `{ prompts: [{time, source, text}], commits: [{time, hash, text}], activity }`. Text is redacted and cut to one line. |
+| `evidence` | `{ prompts: [{time, source, text, areas?, branch?}], commits: [{time, hash, text, areas?}], activity }`. Text is redacted and cut to one line. `areas` are the folders a commit changed (up to 6) or that Claude Code edited answering a prompt (up to 4), most changed first, relative to the repository. `branch` is the git branch Claude Code was on. Both are left off when empty. |
 
 The renderer adds `mergedIds` to an entry made with **Merge with AI**: the ids of the entries it replaced, recorded in the ledger with it. It also adds UI flags: `userEdited` (description typed by hand, AI leaves it alone), `touched` (anything changed by hand: description, times, project, task, tick; the AI no longer splits that session again), `ai`, `manual` (waiting times edited by hand), `userUnchecked`. Changing the project of one part changes it for every part of the session with the same project.
 
 ### Choosing project, task and description (`match.js`)
 
 - **Project suggestion:** the folder name is split into tokens and matched against project names. Projects you logged to recently rank higher. With no match the draft starts unticked as a "New folder".
-- **Task guess (no AI):** task-name tokens are matched against the prompt and commit text, with URLs and paths removed first. With no match it takes the task you used most recently in that project, then a task called "General".
+- **Task guess (no AI):** task-name tokens are matched against the prompt and commit text (URLs and paths removed first) and the words of the folders the work changed (`areas`: `src/app/web-content` gives "web content"). It uses its own stop words (`TASK_STOP`), so a task may be called "Projects" or "Web content", which project matching ignores. With no match it takes the task you used most recently in that project, then a task called "General".
 - **Fallback description:** the commit subjects without their `type(scope):` prefix, joined with `;` (of similar commits only the latest is kept), else the first line of the first prompt.
 
 ### Waiting for tasks (`shared.placeWaiting`)
@@ -216,6 +216,7 @@ The renderer runs the same function (`recalcWaiting`) on every change: tick, tim
 - Files: `~/.claude/projects/<encoded path>/<session>.jsonl`, or under `CLAUDE_CONFIG_DIR` if it is set. Only files changed since the start of the window are read, streamed line by line.
 - Each line's timestamp is cut out of the raw text before `JSON.parse`. Lines can be megabytes of tool output, so this is the main speed-up.
 - **Prompt:** `type: "user"`, `message.role: "user"`, not `isSidechain`, `isMeta` or `isCompactSummary`, has text and no `tool_result`, and does not start with slash-command or system markers (`<command-`, `<system-reminder`, "This session is being continued…", and others).
+- **Edited files:** the `file_path` of `Edit`, `Write`, `MultiEdit` and `NotebookEdit` tool calls in Claude's replies is added to the `files` of the prompt being answered, relative to `cwd` (files outside it are left out). The planner turns them into `areas`. The prompt also keeps `gitBranch` as `branch`.
 - **Activity:** every other user/assistant line, at most one per minute per file.
 - `cwd` comes from the line itself. Git Bash spellings like `/c/Projects/x` are normalised to `C:\Projects\x`.
 - Claude Code deletes transcripts older than 30 days by default, so older days have no prompts.
@@ -237,7 +238,7 @@ Older Cursor versions have no `composerHeaders` table and keep `conversation[]` 
 
 - Repositories: the git roots of every folder used that day, plus every mapped folder that is not excluded.
 - `gitTop(dir)` runs `git rev-parse --path-format=absolute --show-toplevel --git-common-dir`. A worktree resolves to its main repository. Results are cached.
-- `git log --exclude=refs/stash --all --no-merges --since/--until` (widened by a day) `--pretty=%H %at %ae %s`. Commits are then filtered by author time inside the window and by author email (`settings.authorEmails` plus the repository's `user.email`). The same commit on several branches (same author time and subject) counts once.
+- `git -c core.quotepath=false log --exclude=refs/stash --all --no-merges --name-only --since/--until` (widened by a day), each commit as `\x1e%H\x1f%at\x1f%ae\x1f%s\x1f` followed by the files it changed. The files become the commit's `areas` (`util.areasOf`: their folders, most changed first, top-level files left out). Commits are then filtered by author time inside the window and by author email (`settings.authorEmails` plus the repository's `user.email`). The same commit on several branches (same author time and subject) counts once.
 - Every git call uses `windowsHide: true`, so no console windows flash.
 
 ## Clockify integration
@@ -250,7 +251,7 @@ Older Cursor versions have no `composerHeaders` table and keep `conversation[]` 
 | `GET /workspaces` | Workspace list |
 | `GET /workspaces/{ws}/projects?archived=false&hydrated=true` | Projects with their tasks |
 | `GET /workspaces/{ws}/tags?archived=false` | Tags |
-| `GET /workspaces/{ws}/user/{uid}/time-entries?page-size=60` | Recent entries: style examples, usage ranking, default tags |
+| `GET /workspaces/{ws}/user/{uid}/time-entries?page-size=200` | Recent entries: style examples, what each task covers, usage ranking, default tags |
 | `GET …/time-entries?start=…&end=…` | Entries already logged on the planned day |
 | `GET …/time-entries?hydrated=true&page=…&page-size=50` | Tracker history, with project, task and tag names |
 | `POST /workspaces/{ws}/time-entries` | Create an entry |
@@ -268,7 +269,8 @@ Older Cursor versions have no `composerHeaders` table and keep `conversation[]` 
 
 - Request: `POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`, header `x-goog-api-key`, `responseMimeType: application/json`, `temperature: 0.2`. One request covers all the work drafts of a day.
 - **What it is asked about.** The renderer sends the work drafts you have not edited, each with `split: true` unless you changed something in its session. The parts of an unchanged session are joined back into one session the AI may split again (up to 5 pieces). Every other draft is asked about alone, with `maxPieces: 1`: the AI only rewrites its description and task.
-- Per session it sends the project name, the time range, `maxPieces`, up to 80 items in time order (`{ id, at, type: prompt|commit, text }`, prompt text cut to 220 characters and already redacted), and the list of active tasks when the task is not fixed by a mapping. It also sends up to 15 of your recent descriptions as style examples.
+- Per session it sends the project name, the time range, `maxPieces`, the branch names of its prompts (without main, master, dev, develop, staging, test), up to 80 items in time order (`{ id, at, type: prompt|commit, text, areas }`, prompt text cut to 220 characters and already redacted, up to 4 folders each), and, when the task is not fixed by a mapping, the active tasks (`taskChoices`: each with up to 5 descriptions you logged on it before, from your last 200 entries). It also sends up to 15 of your recent descriptions as style examples.
+- **Picking the task** (`TASK_RULES`, also used by the merge): tasks usually name an area or module of the product; the AI weighs the folders the work changed, the commit scopes and words, the prompts and the branch names, and treats a task's past descriptions as examples of what belongs to it. It answers `null` only when nothing fits.
 - The instructions: split only for clearly different features or areas; commits are the strongest signal, and commits about the same work are one piece; housekeeping (branches, stash, merge conflicts, pushing, "summarize") goes with the work it serves.
 - Answer: `[{ session, pieces: [{ items, description, taskId|null }] }]`. `assignItems` gives each item to the first piece that lists it; items left out go with their nearest placed neighbour. `layoutGroups` then turns the pieces into times. A `taskId` not in the session's task list is replaced by the word-match guess.
 - Result: `{ ids, parts }` per session. The renderer replaces the drafts in `ids` with `parts`, which keep the project, tags and tick of the first draft. It skips a session you changed while the AI was writing.
@@ -279,7 +281,7 @@ Older Cursor versions have no `composerHeaders` table and keep `conversation[]` 
 
 **Merge with AI**, next to Scan again on the Day page, opens a dialog listing the work entries not yet in Clockify (ticked or not). You pick two or more that are one piece of work.
 
-- The request sends the project name, each entry's time and current description (so your own edits count), the commits made during them in time order with repeats removed (up to 60), and the project's active tasks when the longest entry's task is not fixed by a mapping. Prompts (up to 40) are sent only when there is no commit at all. Answer: `{ description, taskId|null }`; a task the project does not have becomes `null`.
+- The request sends the project name, each entry's time and current description (so your own edits count), the commits made during them in time order with repeats removed (up to 60), the 10 folders the work changed most, the branch names, and the project's active tasks with their past descriptions when the longest entry's task is not fixed by a mapping. Prompts (up to 40) are sent only when there is no commit at all. Answer: `{ description, taskId|null }`; a task the project does not have becomes `null`.
 - `mergeDrafts` in the renderer replaces the picked entries with one: it starts where the first starts and lasts as long as all of them together, so the time logged does not change. The longest entry gives the project, task (unless the AI picked one), folder and tick; tags are joined, evidence is combined. It is marked `touched` and `userEdited`, so **Write descriptions with AI** leaves it alone. If it now covers ticked entries that were between the picked ones, `settleOverlaps` (the same code as Fix times) moves them later.
 - Without AI (off, no key, busy or failing), the merge still happens and the description is the entries' descriptions joined with `;`, with a toast asking you to edit it.
 
@@ -321,7 +323,7 @@ state = {
   loading, busy, open,   // spinners, 'ai' / 'push', expanded evidence rows
   form, detected,        // Settings form being edited, detected folders
   pickers,               // open state of popovers, by key
-  tracker: { form, entries, page, hasMore, loading, error, adding },
+  tracker: { form, entries, page, hasMore, loading, refreshing, error, adding },
 }
 ```
 
@@ -349,7 +351,7 @@ Popovers stop click propagation. A document-level click or Escape closes any ope
 ### Views
 
 - **Day** (`renderDay`): header with date navigation, **Merge with AI** (`openMerge`, a dialog in `#modal`) and Scan again, summary (work, waiting, already in Clockify, total, and a target band for the min–max range), warnings, the drafts table (colour edge per project, time / duration, project / task, description textarea, tags, evidence), entries already in Clockify, and a sticky action bar ("Write descriptions with AI", "Send").
-- **Tracker** (`renderTracker`): the manual entry bar (description, project picker, tags, start–end, date, duration, Add), then history grouped by week and day with totals, "Use again" and delete on each row, and Newer / Older paging (50 per page). An end time before the start means the next day.
+- **Tracker** (`renderTracker`): a **Refresh** button in the header, the manual entry bar (description, project picker, tags, start–end, date, duration, Add), then history grouped by week and day with totals, "Use again" and delete on each row, and Newer / Older paging (50 per page). An end time before the start means the next day. Refresh (`refreshTracker`) fetches the catalog again (`catalog:get` with `refresh`) and then the page you are on, to pick up changes made in Clockify itself. It leaves the Day page's plan alone.
 - **Settings** (`renderSettings`): Clockify, waiting task, tags, your day, session rules, sources, project folders (mapping table and detection), excluded folders, Gemini, reminder and startup. It edits `state.form` and saves on "Save settings".
 
 ## Settings and stored data
@@ -383,11 +385,12 @@ Main settings groups (see `src/core/defaults.js`):
 - All dynamic text, including prompts, goes into the DOM as text nodes. `innerHTML` is never used.
 - API keys stay in the main process. `settings:get` blanks them, and the renderer sends an empty field to mean "unchanged".
 - Before prompt text is stored, shown or sent to Gemini, `redact()` removes things that look like secrets: provider key prefixes, JWTs, long hex or base64 strings, and `password=` / `token:` pairs.
+- What Gemini receives: redacted prompt text, commit subjects, the folder paths the work changed (relative to the repository, never file contents or file names), branch names, task names, and descriptions from your own recent Clockify entries.
 - External links open in the browser only when they are `https:`. The app never opens new windows.
 
 ## Testing and dev tools
 
-- `npm test` runs `test/core.test.js`: session building, waiting placement, day boundaries, duration parsing, redaction, path normalisation, tag learning, subfolder merging, folder exclusion, settings merging, and splitting a session (by commits, and by a canned Gemini answer with `fetch` stubbed). The tests touch no network and no real data.
+- `npm test` runs `test/core.test.js`: session building, waiting placement, day boundaries, duration parsing, redaction, path normalisation, tag learning, subfolder merging, folder exclusion, settings merging, splitting a session (by commits, and by a canned Gemini answer with `fetch` stubbed), merging entries, and picking the task (folders from a throwaway git repository and a fake Claude Code transcript in the temp folder, what the AI is sent, the guess without AI). The tests touch no network and no real data.
 - `scripts/dry-run.cjs <date>` prints the plan of a day from your real data, with no UI. It sends nothing.
 - **Screenshot mode** for checking the UI without clicking:
 

@@ -72,7 +72,8 @@ class Clockify {
     return this.all(`/workspaces/${ws}/user/${userId}/time-entries?start=${iso(from)}&end=${iso(to)}`);
   }
 
-  recentEntries(ws, userId, count = 60) {
+  // Your last 200 entries: style examples for the AI, what each task covers, usual tags.
+  recentEntries(ws, userId, count = 200) {
     return this.req('GET', `/workspaces/${ws}/user/${userId}/time-entries?page-size=${count}`);
   }
 

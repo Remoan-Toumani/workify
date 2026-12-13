@@ -1,7 +1,7 @@
 'use strict';
 const { execFile, execFileSync } = require('child_process');
 const path = require('path');
-const { normPath } = require('../util');
+const { normPath, areasOf } = require('../util');
 
 const topCache = new Map();
 
@@ -51,13 +51,14 @@ async function collectGit({ repos, from, to, authors = [] }) {
       const mine = await myEmails(repo, authors);
       // --since/--until use committer time; widen them and filter on author time below.
       const log = await git([
-        'log', '--exclude=refs/stash', '--all', '--no-merges',
+        '-c', 'core.quotepath=false', 'log', '--exclude=refs/stash', '--all', '--no-merges', '--name-only',
         `--since=${new Date(from - DAY).toISOString()}`, `--until=${new Date(to + DAY).toISOString()}`,
-        '--pretty=format:%H%x1f%at%x1f%ae%x1f%s%x1e',
+        // Each commit: a record mark, its fields, then the files it changed, one per line.
+        '--pretty=format:%x1e%H%x1f%at%x1f%ae%x1f%s%x1f',
       ], repo);
       const seen = new Set();
       for (const rec of log.split('\x1e')) {
-        const [hash, at, email, subject] = rec.replace(/^\s+/, '').split('\x1f');
+        const [hash, at, email, subject, files = ''] = rec.replace(/^\s+/, '').split('\x1f');
         if (!hash || !subject || STASH_SUBJECT.test(subject)) continue;
         const time = Number(at) * 1000;
         if (!(time >= from && time < to)) continue;
@@ -65,7 +66,8 @@ async function collectGit({ repos, from, to, authors = [] }) {
         const k = `${at}|${subject}`; // the same commit cherry-picked or rebased onto another branch
         if (seen.has(k)) continue;
         seen.add(k);
-        events.push({ time, source: 'git', kind: 'commit', text: subject, cwd: repo, hash: hash.slice(0, 8) });
+        // The folders it changed show which part of the product it is about (used to pick the task).
+        events.push({ time, source: 'git', kind: 'commit', text: subject, cwd: repo, hash: hash.slice(0, 8), areas: areasOf(files.split('\n')) });
       }
     } catch (err) {
       warnings.push(`git log failed in ${repo}: ${String(err.message).split('\n')[0]}`);

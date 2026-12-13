@@ -311,6 +311,7 @@ tr.evidence td { background: #fafbfc; padding: 16px 20px 18px 60px; }
 
 /* ---------- tracker ---------- */
 .tracker-head { display: flex; align-items: baseline; gap: 14px; margin-bottom: 18px; flex-wrap: wrap; }
+.tracker-head .btn { margin-left: auto; align-self: center; }
 .manual {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 10px 12px; position: relative; z-index: 6;

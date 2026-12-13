@@ -28,16 +28,26 @@ function evidenceText(draft) {
     .replace(/\S*[\\/]\S*/g, ' ');
 }
 
-// Picks the active task whose name best matches the session's prompts and commits.
+// Words that say nothing about the task. Unlike project matching, "projects" or "web" may
+// well be a task's name here.
+const TASK_STOP = new Set([
+  'the', 'and', 'for', 'with', 'from', 'this', 'that', 'add', 'new', 'fix', 'update',
+  'src', 'app', 'lib', 'components', 'component', 'utils', 'hooks', 'pages', 'test', 'tests', 'index', 'common', 'shared',
+]);
+
+// The folders the work changed, as words: "src/app/web-content" gives "web content".
+const areaText = (draft) => [...draft.evidence.prompts, ...draft.evidence.commits].flatMap((x) => x.areas || []).join(' ');
+
+// Picks the active task whose name best matches the session's prompts, commits and the folders they changed.
 // With no match, it takes the task you logged most recently in that project, then "General".
 function guessTask(draft, project, recent = []) {
   if (!project) return '';
   const active = project.tasks.filter((t) => t.status !== 'DONE');
   if (!active.length) return '';
-  const words = new Set(tokens(evidenceText(draft)).flatMap((w) => [w, w.replace(/s$/, '')]));
+  const words = new Set(tokens(`${evidenceText(draft)} ${areaText(draft)}`, TASK_STOP).flatMap((w) => [w, w.replace(/s$/, '')]));
   let best = null;
   for (const t of active) {
-    const hits = tokens(t.name).filter((x) => words.has(x) || words.has(x.replace(/s$/, ''))).length;
+    const hits = tokens(t.name, TASK_STOP).filter((x) => words.has(x) || words.has(x.replace(/s$/, ''))).length;
     if (hits && (!best || hits > best.hits)) best = { id: t.id, hits };
   }
   if (best) return best.id;
