@@ -29,14 +29,14 @@ This guide explains how the code is put together. For a quick start, see the [RE
 |---|---|
 | Runtime | Electron 45 (Chromium + Node 24) |
 | Language | Plain JavaScript (CommonJS in the main process, a classic script in the renderer). No build step, no framework. |
-| Runtime dependencies | None. SQLite comes from Node's built-in `node:sqlite`, HTTP from `fetch`. |
+| Runtime dependencies | `electron-updater` (updates from GitHub Releases). SQLite comes from Node's built-in `node:sqlite`, HTTP from `fetch`. |
 | Dev dependencies | `electron`, `electron-builder` |
 
 ```
 npm start        # run the app (development)
 npm test         # unit tests (node --test)
 npm run icons    # redraw assets/icon.png, tray.png, tray@2x.png
-npm run dist     # build the Windows installer into dist/
+npm run dist     # build the Windows installer and latest.yml into dist/ (publishes nothing)
 node --env-file=.env scripts/dry-run.cjs 2026-12-03   # plan a day in the terminal, sends nothing
 ```
 
@@ -65,6 +65,7 @@ src/
     main.js             Electron main process: window, tray, IPC, reminder, startup
     preload.js          contextBridge API exposed to the renderer as `api`
     store.js            settings.json (encrypted keys) and ledger.json
+    updater.js          Update check, download and install (electron-updater)
   renderer/
     index.html          Shell: top bar, tabs, <main>, toast
     app.js              The whole UI: state, views, components
@@ -117,6 +118,10 @@ All file access, network calls and secrets stay in the main process. The rendere
 | `folders:detect` | `detectFolders()` | Folders used in Claude Code / Cursor in the last 30 days, with a suggested project |
 | `folders:pick` | `pickFolder()` | Native folder dialog |
 | `nav` (main → renderer) | `onNavigate(cb)` | Opens today's Day page, used by the tray menu and the reminder |
+| `update:status` | `getUpdate()` | The updater's current status (the renderer asks once at start) |
+| `update:download` | `downloadUpdate()` | "Update now" / "Try again": download, verify, install, restart |
+| `update:later` | `updateLater()` | Hides the bar; the same version is not offered again until Workify restarts |
+| `update` (main → renderer) | `onUpdate(cb)` | Every change of the update status |
 
 ## How a day is planned
 
@@ -276,9 +281,20 @@ Older Cursor versions have no `composerHeaders` table and keep `conversation[]` 
 1. `--lang=en-GB`, so dates and numbers are formatted the British way.
 2. `migrateOldDataFolder()`: the app used to be called Worklog. It moves `%APPDATA%\Worklog` to `%APPDATA%\Workify` once, as a whole folder, because the encrypted keys depend on the `Local State` file next to them. Electron creates the new folder empty at startup, so it is removed first, and only if still empty. If the move fails, the old folder is used.
 3. Single-instance lock. A second launch focuses the existing window.
-4. On ready: load the settings (decrypting the keys), import `.env` in development, apply "start with Windows" (installed app only), register IPC, create the window (hidden with `--hidden`), create the tray, start the reminder timer.
+4. On ready: load the settings (decrypting the keys), import `.env` in development, apply "start with Windows" (installed app only), register IPC, create the window (hidden with `--hidden`), create the tray, start the reminder timer and the update check.
 
 **Window and tray**: closing the window hides it; Quit is in the tray menu. The first time it hides, a balloon says it is still running.
+
+**Updates** (`updater.js`): in the installed app, electron-updater checks GitHub Releases 4 s after start and then every 6 hours. It reads `app-update.yml` (written into the package by electron-builder from `build.publish`) and then `latest.yml` of the newest release. Nothing downloads on its own (`autoDownload = false`).
+
+| Status | Bar at the top of the window |
+|---|---|
+| `available` | "A new version of Workify is ready", the version you have, a "What's new" link to the release, **Later** and **Update now** |
+| `downloading` | Progress bar with the percentage |
+| `installing` | The download matched the SHA-512 in `latest.yml`. After 1.5 s Workify quits, the installer runs silently (`quitAndInstall(true, true)`) and starts Workify again. |
+| `error` | Only for a failed download (a failed check stays quiet): the reason, **Try again**, and a link to download the installer from the release page |
+
+**Later** hides the bar for that version until Workify restarts, so it is offered again the next time it opens. The renderer asks for the status when it starts, because a check can finish while the window is still hidden in the tray. In development the updater is off.
 
 **Reminder**: checked every 30 s. It fires once per logical day, within an hour after `settings.reminder.time`, and only if nothing was sent to Clockify that day. Clicking the notification opens today.
 
@@ -374,11 +390,28 @@ Main settings groups (see `src/core/defaults.js`):
   npx electron .
   ```
 
-  It waits up to 60 s for `data-ready`, forwards renderer console messages, and never creates the tray. The window is visible while it runs.
+  It waits up to 60 s for `data-ready`, forwards renderer console messages, and never creates the tray. The window is visible while it runs. `WORKIFY_EVAL` may return a promise; it is awaited.
+- **Testing updates.** Set `WORKIFY_UPDATE_TEST` to an update config file, for example a generic feed on a local server:
+
+  ```yaml
+  provider: generic
+  url: http://127.0.0.1:8080/        # serves latest.yml and the installer it names
+  updaterCacheDirName: workify-updater-test
+  ```
+
+  The updater then runs in development too (also in screenshot mode). It checks, downloads and verifies, and stops at `installing` without installing anything. Delete `%LOCALAPPDATA%\workify-updater-test` afterwards.
 
 ## Building
 
-`npm run dist` uses electron-builder (NSIS, x64) and produces `dist/Workify Setup <version>.exe`. The package contains `src/`, `assets/` and `package.json`. There are no native modules to rebuild. The installer is not code-signed, so Windows SmartScreen asks for confirmation ("More info → Run anyway").
+`npm run dist` uses electron-builder (NSIS, x64, `--publish never`) and produces, in `dist/`:
+
+- `Workify-Setup-<version>.exe`, the installer (`nsis.artifactName`)
+- `Workify-Setup-<version>.exe.blockmap`, which lets later updates download only the changed blocks
+- `latest.yml`, the version, file name, size and SHA-512 that the installed apps read
+
+The package contains `src/`, `assets/`, `package.json` and the production `node_modules` (electron-updater). There are no native modules to rebuild.
+
+**Releasing a version:** set the version (`npm version <x.y.z> --no-git-tag-version`), run `npm run dist`, commit and push, then create the GitHub release with the tag `v<x.y.z>` and upload **all three files**. Without `latest.yml` the installed apps do not see the release. Installs of 0.1.0 and 0.2.0 have no updater, so they need the new installer once by hand. The installer is not code-signed, so Windows SmartScreen asks for confirmation ("More info → Run anyway").
 
 ## Gotchas
 

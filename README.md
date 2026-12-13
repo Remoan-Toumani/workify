@@ -10,7 +10,7 @@ How the code is put together: [docs/CODE_GUIDE.md](docs/CODE_GUIDE.md).
 npm install
 npm start          # run in development (reads CLOCKIFY_API_KEY / GEMINI_API_KEY from .env the first time)
 npm test           # unit tests for session building and the waiting-time logic
-npm run dist       # build the installer: dist/Workify Setup <version>.exe
+npm run dist       # build the installer and latest.yml: dist/Workify-Setup-<version>.exe
 ```
 
 `node --env-file=.env scripts/dry-run.cjs 2026-12-03` prints the plan for a day without the UI and without sending anything.

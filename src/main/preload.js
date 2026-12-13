@@ -14,4 +14,8 @@ contextBridge.exposeInMainWorld('api', {
   detectFolders: () => ipcRenderer.invoke('folders:detect'),
   pickFolder: () => ipcRenderer.invoke('folders:pick'),
   onNavigate: (cb) => ipcRenderer.on('nav', (_e, where) => cb(where)),
+  getUpdate: () => ipcRenderer.invoke('update:status'),
+  downloadUpdate: () => ipcRenderer.invoke('update:download'),
+  updateLater: () => ipcRenderer.invoke('update:later'),
+  onUpdate: (cb) => ipcRenderer.on('update', (_e, status) => cb(status)),
 });

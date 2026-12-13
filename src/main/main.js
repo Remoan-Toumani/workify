@@ -8,6 +8,7 @@ const { planDay, pushDrafts, entryBody } = require('../core/planner');
 const { describeDrafts } = require('../core/ai');
 const { detectFolders } = require('../core/detect');
 const S = require('../core/shared');
+const { createUpdater } = require('./updater');
 
 const ROOT = path.join(__dirname, '..', '..');
 const ASSETS = path.join(ROOT, 'assets');
@@ -20,6 +21,8 @@ let settings = null;
 let catalog = null;
 let trayHintShown = false;
 let lastReminder = '';
+
+let updater = null; // created when the app is ready
 
 // ---------- settings & Clockify ----------
 
@@ -141,6 +144,10 @@ function registerIpc() {
     const r = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
     return r.canceled ? null : r.filePaths[0];
   });
+
+  ipcMain.handle('update:status', () => (updater ? updater.status() : { state: 'off' }));
+  ipcMain.handle('update:download', () => updater && updater.download());
+  ipcMain.handle('update:later', () => updater && updater.later());
 }
 
 // ---------- window & tray ----------
@@ -270,7 +277,12 @@ if (!app.requestSingleInstanceLock()) {
     applyLoginItem();
     registerIpc();
     createWindow(!process.argv.includes('--hidden'));
+    updater = createUpdater({
+      send: (status) => { if (win && !win.isDestroyed()) win.webContents.send('update', status); },
+      beforeInstall: () => { quitting = true; },
+    });
     if (SNAPSHOT) {
+      if (process.env.WORKIFY_UPDATE_TEST) updater.start();
       win.webContents.on('console-message', (...args) => {
         const d = args[0];
         console.log('[renderer]', d && d.message ? d.message : args[2]);
@@ -281,5 +293,6 @@ if (!app.requestSingleInstanceLock()) {
     createTray();
     setInterval(checkReminder, 30000);
     checkReminder();
+    updater.start();
   });
 }

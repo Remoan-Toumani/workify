@@ -1,7 +1,7 @@
 {
   "name": "workify",
   "productName": "Workify",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Turns your commits and Claude/Cursor prompts into Clockify time entries",
   "main": "src/main/main.js",
   "private": true,
@@ -9,7 +9,7 @@
     "start": "electron .",
     "test": "node --test",
     "icons": "node scripts/make-icons.cjs",
-    "dist": "electron-builder --win nsis"
+    "dist": "electron-builder --win nsis --publish never"
   },
   "devDependencies": {
     "electron": "^45.7.0",
@@ -30,7 +30,18 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true
-    }
+      "createDesktopShortcut": true,
+      "artifactName": "${productName}-Setup-${version}.${ext}"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Remoan-Toumani",
+        "repo": "workify"
+      }
+    ]
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
   }
 }

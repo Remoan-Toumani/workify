@@ -1142,6 +1142,60 @@ async function saveSettings() {
   }
 }
 
+// ---------- update bar ----------
+
+const DOWNLOAD_ICON = 'M8 2.5v7.5M4.8 7L8 10.2L11.2 7M3 13h10';
+let update = { state: 'idle' };
+
+// The page's CSP blocks style attributes, so the width is set through the style object.
+function progressBar(percent) {
+  const fill = h('i');
+  fill.style.width = `${percent}%`;
+  return h('div', { class: 'update-progress' }, fill);
+}
+
+// Slides down from the top when GitHub has a newer version (see src/main/updater.js).
+function renderUpdate() {
+  const bar = $('#update');
+  const u = update;
+  const shown = ['available', 'downloading', 'installing', 'error'].includes(u.state);
+  bar.classList.toggle('show', shown);
+  bar.setAttribute('aria-hidden', shown ? 'false' : 'true');
+  if (!shown) return; // keep the old content while it slides away
+
+  const notes = u.notesUrl ? h('a', { href: u.notesUrl, target: '_blank', rel: 'noreferrer' }, 'What’s new') : null;
+  const later = h('button', { class: 'btn', onclick: () => api.updateLater() }, 'Later');
+  const go = (label) => h('button', { class: 'btn primary', onclick: () => api.downloadUpdate() }, label);
+  let title;
+  let sub;
+  let actions = [];
+  let progress = null;
+  if (u.state === 'available') {
+    title = 'A new version of Workify is ready';
+    sub = [`Version ${u.version} · you have ${u.current}`, notes && ' · ', notes];
+    actions = [later, go('Update now')];
+  } else if (u.state === 'downloading') {
+    title = `Downloading Workify ${u.version}…`;
+    sub = `${u.percent || 0}% · you can keep working`;
+    progress = progressBar(u.percent || 0);
+  } else if (u.state === 'installing') {
+    title = `Installing Workify ${u.version}`;
+    sub = 'Workify will close and open again in a moment.';
+    progress = progressBar(100);
+  } else {
+    title = 'The update could not be downloaded';
+    sub = [u.message || 'Check your connection and try again.', ' · ',
+      h('a', { href: u.notesUrl, target: '_blank', rel: 'noreferrer' }, 'Download it yourself')];
+    actions = [later, go('Try again')];
+  }
+  bar.className = `update-bar show ${u.state}`;
+  bar.replaceChildren(...[
+    h('div', { class: 'update-icon' }, svgIcon(DOWNLOAD_ICON, 20)),
+    h('div', { class: 'update-text' }, h('strong', null, title), h('span', null, sub), progress),
+    actions.length ? h('div', { class: 'update-actions' }, actions) : null,
+  ].filter(Boolean)); // replaceChildren would print a null as text
+}
+
 // ---------- shell ----------
 
 function render() {
@@ -1179,6 +1233,8 @@ async function init() {
   api.onNavigate((where) => {
     if (where === 'today') goToDate(S.logicalToday(state.settings.day.startHour));
   });
+  api.onUpdate((u) => { update = u; renderUpdate(); });
+  api.getUpdate().then((u) => { update = u; renderUpdate(); });
   state.settings = await api.getSettings();
   if (!state.date) state.date = S.logicalToday(state.settings.day.startHour);
   if (state.settings.hasClockifyKey) await loadCatalog();
