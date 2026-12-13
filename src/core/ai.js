@@ -1,5 +1,8 @@
 'use strict';
 const { oneLine } = require('./util');
+const { layoutGroups, evidenceItems, toEvidence } = require('./split');
+const { guessTask } = require('./match');
+const S = require('./shared');
 
 const GEMINI = 'https://generativelanguage.googleapis.com/v1beta/models';
 
@@ -56,50 +59,145 @@ function styleExamples(catalog) {
   return [...seen].slice(0, 15);
 }
 
+const MAX_PIECES = 5;
+const MAX_ITEMS = 80;
+
+// What the AI is asked about: a whole session it may split again (the drafts the session
+// was split into without AI), or a single entry it only describes.
+function unitsOf(drafts) {
+  const units = [];
+  const bySession = new Map();
+  for (const d of drafts) {
+    if (d.split && d.sessionId) {
+      if (!bySession.has(d.sessionId)) {
+        const u = { drafts: [], split: true };
+        bySession.set(d.sessionId, u);
+        units.push(u);
+      }
+      bySession.get(d.sessionId).drafts.push(d);
+    } else units.push({ drafts: [d], split: false });
+  }
+  for (const u of units) {
+    u.drafts.sort((a, b) => a.start - b.start);
+    u.first = u.drafts[0];
+    u.start = u.first.start;
+    u.end = Math.max(...u.drafts.map((d) => d.end));
+    u.activity = u.drafts.reduce((s, d) => s + (d.evidence.activity || 0), 0);
+    u.items = evidenceItems({
+      prompts: u.drafts.flatMap((d) => d.evidence.prompts),
+      commits: u.drafts.flatMap((d) => d.evidence.commits),
+    });
+  }
+  return units;
+}
+
+// The piece each item belongs to. Items the AI left out (or sent twice) go with the
+// nearest item it did place.
+function assignItems(items, pieces) {
+  const groupOf = items.map(() => -1);
+  pieces.forEach((p, g) => {
+    for (const id of Array.isArray(p.items) ? p.items : []) {
+      const i = Number(id);
+      if (Number.isInteger(i) && i >= 0 && i < items.length && groupOf[i] === -1) groupOf[i] = g;
+    }
+  });
+  if (groupOf.every((g) => g === -1)) return items.map(() => 0);
+  return groupOf.map((g, i) => {
+    if (g !== -1) return g;
+    for (let k = 1; ; k++) {
+      if (i - k >= 0 && groupOf[i - k] !== -1) return groupOf[i - k];
+      if (i + k < items.length && groupOf[i + k] !== -1) return groupOf[i + k];
+    }
+  });
+}
+
 /**
- * Writes a description for each work draft and, where the task is not fixed by a
- * folder mapping, picks a task. Only redacted prompt text and commit subjects are sent.
+ * Splits each session into its pieces of work and writes a description (and, where a
+ * folder mapping does not fix it, a task) for each piece. Only redacted prompt text and
+ * commit subjects are sent. Each result replaces the drafts in `ids` with `parts`.
  */
 async function describeDrafts({ drafts, catalog, settings }) {
   if (!settings.ai.enabled) throw new Error('AI descriptions are turned off in Settings.');
   if (!settings.ai.apiKey) throw new Error('Add a Gemini API key in Settings to write descriptions with AI.');
   const projects = new Map(catalog.projects.map((p) => [p.id, p]));
-  const work = drafts.filter((d) => d.kind === 'work' && d.evidence);
-  if (!work.length) return { model: settings.ai.model, results: [] };
+  const units = unitsOf(drafts.filter((d) => d.kind === 'work' && d.evidence));
+  if (!units.length) return { model: settings.ai.model, results: [] };
 
-  const items = work.map((d, i) => {
-    const p = projects.get(d.projectId);
+  const activeTasks = (p) => p.tasks.filter((t) => t.status !== 'DONE');
+  const input = units.map((u, i) => {
+    const p = projects.get(u.first.projectId);
     return {
-      i,
-      project: p ? p.name : d.folderName,
-      minutes: Math.round((d.end - d.start) / 60000),
-      tasks: d.autoTask && p ? p.tasks.filter((t) => t.status !== 'DONE').map((t) => ({ id: t.id, name: t.name })) : undefined,
-      prompts: d.evidence.prompts.slice(0, 25).map((x) => x.text.slice(0, 220)),
-      commits: d.evidence.commits.slice(0, 25).map((x) => x.text),
+      session: i,
+      project: p ? p.name : u.first.folderName,
+      from: S.hhmm(u.start),
+      to: S.hhmm(u.end),
+      maxPieces: u.split ? MAX_PIECES : 1,
+      tasks: u.first.autoTask && p ? activeTasks(p).map((t) => ({ id: t.id, name: t.name })) : undefined,
+      items: u.items.slice(0, MAX_ITEMS).map((it, k) => ({ id: k, at: S.hhmm(it.time), type: it.kind, text: it.text.slice(0, 220) })),
     };
   });
 
   const examples = styleExamples(catalog);
   const prompt = [
     'You fill in Clockify time entries for a software developer.',
-    'For each work session below, write ONE short description in English (4 to 14 words) of the work that was done,',
-    'based only on its commits and prompts. Prompts may be in Arabic; always answer in English.',
-    'Describe the feature or fix, not the conversation. No file paths, no secrets, no quotes, no trailing period.',
-    'If a session has a "tasks" list, pick the taskId that best fits the work, or null if none fits.',
-    'Reply with JSON only: [{"i": number, "description": string, "taskId": string | null}]',
+    'Each work session below lists, in time order, the prompts the developer sent to AI coding tools and the git commits they made.',
+    'Split each session into the separate pieces of work it contains. Each piece becomes one time entry.',
+    '',
+    'How to split:',
+    '- A piece is one feature, fix or area of the product. Split only when the work is clearly about different things.',
+    '- Commits are the strongest signal. Commits about the same work (the same scope, or the same feature in other words) belong to ONE piece. Never make two pieces for the same work.',
+    '- A commit usually closes the work of the prompts just before it.',
+    '- Housekeeping is not a piece of its own: git branches, stash, merge conflicts, pushing, "summarize what you did", short follow-up questions. Put it with the work it serves.',
+    '- Every item belongs to exactly one piece. Use at most "maxPieces" pieces; use 1 when the whole session is one piece of work.',
+    '',
+    'For each piece write a short description in English (4 to 14 words) of the work that was done.',
+    'Prompts may be in Arabic; always answer in English. Describe the feature or fix, not the conversation.',
+    'No file paths, no secrets, no quotes, no trailing period.',
+    'If a session has a "tasks" list, pick the taskId that best fits each piece, or null if none fits.',
+    '',
+    'Reply with JSON only: [{"session": number, "pieces": [{"items": [item ids], "description": string, "taskId": string | null}]}]',
     examples.length ? '\nThe developer writes descriptions like these:\n' + examples.map((e) => `- ${e}`).join('\n') : '',
-    '\nSessions:\n' + JSON.stringify(items),
+    '\nSessions:\n' + JSON.stringify(input),
   ].join('\n');
 
   const models = [...new Set([settings.ai.model, settings.ai.fallbackModel].filter(Boolean))];
   const { model, answer } = await generate({ apiKey: settings.ai.apiKey, models, prompt });
   const list = Array.isArray(answer) ? answer : [];
-  const results = work.map((d, i) => {
-    const r = list.find((x) => x && Number(x.i) === i) || {};
-    const valid = items[i].tasks && items[i].tasks.some((t) => t.id === r.taskId);
-    return { id: d.id, description: r.description ? oneLine(r.description, 200) : null, taskId: valid ? r.taskId : null };
+  const o = settings.sessions;
+
+  const results = [];
+  units.forEach((u, i) => {
+    const r = list.find((x) => x && Number(x.session) === i);
+    const pieces = (r && Array.isArray(r.pieces) ? r.pieces : []).filter((p) => p && typeof p.description === 'string' && p.description.trim());
+    if (!pieces.length) return;
+    const blocks = layoutGroups({
+      items: u.items,
+      groupOf: u.split ? assignItems(u.items, pieces) : u.items.map(() => 0),
+      start: u.start,
+      end: u.end,
+      minMs: o.minMinutes * S.MIN,
+      stepMs: o.roundMinutes * S.MIN,
+      maxParts: u.split ? MAX_PIECES : 1,
+    });
+    const project = projects.get(u.first.projectId);
+    const tasks = project ? activeTasks(project) : [];
+    const parts = blocks.map((b, k) => {
+      const piece = pieces[b.group] || pieces[0];
+      const part = {
+        id: !u.split ? u.first.id : blocks.length === 1 ? u.first.sessionId : `${u.first.sessionId}#${k}`,
+        start: b.start,
+        end: b.end,
+        description: oneLine(piece.description, 200),
+        evidence: toEvidence(b.items.map((x) => u.items[x]), k === 0 ? u.activity : 0),
+      };
+      if (u.first.autoTask && project) {
+        part.taskId = tasks.some((t) => t.id === piece.taskId) ? piece.taskId : guessTask(part, project, catalog.recent);
+      }
+      return part;
+    });
+    results.push({ ids: u.drafts.map((d) => d.id), parts });
   });
   return { model, results };
 }
 
-module.exports = { describeDrafts };
+module.exports = { describeDrafts, assignItems };

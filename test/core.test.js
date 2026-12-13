@@ -146,3 +146,113 @@ test('saved settings merge over defaults', () => {
   const merged = deepMerge({ a: { x: 1, y: 2 }, list: [1] }, { a: { y: 3 }, list: [] });
   assert.deepStrictEqual(merged, { a: { x: 1, y: 3 }, list: [] });
 });
+
+// ---------- splitting a session into pieces of work ----------
+
+const SPLIT = require('../src/core/split');
+const T1 = new Date(2026, 11, 9, 14, 40).getTime(); // 14:40, the session start
+const hm = (h, m) => new Date(2026, 11, 9, h, m).getTime();
+const p = (h, m, text = 'prompt') => ({ time: hm(h, m), kind: 'prompt', text, source: 'claude' });
+const c = (h, m, text) => ({ time: hm(h, m), kind: 'commit', text, hash: 'abc1234' });
+
+// The prompts and commits of one afternoon, in time order (git stash commits removed).
+const afternoon = [
+  p(14, 53, 'add a total_related_leads column with a number filter and sort'),
+  p(15, 6, 'checkout the branch of the epic'),
+  p(15, 18, 'related leads tab: same actions as the leads table'),
+  c(15, 35, 'feat(project-management): enhance project leads and related leads functionality'),
+  p(15, 53, 'Data Mining: preserve applied filters in the URL'),
+  p(16, 24, 'App Users table: keep filters when going back'),
+  c(16, 40, 'refactor(social-scraping): streamline pagination and filtering logic across components'),
+  p(16, 41, 'fix the conflict on test'),
+  p(16, 56, 'zone 3d upload validation rules for apartment pictures'),
+  c(17, 5, 'feat(zone-viewer): update apartment image validation and naming conventions'),
+];
+
+test('without AI, each commit closes a piece of work', () => {
+  const groupOf = SPLIT.groupByCommits(afternoon);
+  assert.deepStrictEqual(groupOf, [0, 0, 0, 0, 1, 1, 1, 2, 2, 2]);
+  const blocks = SPLIT.layoutGroups({ items: afternoon, groupOf, start: T1, end: hm(17, 20) });
+  assert.deepStrictEqual(blocks.map((b) => [S.hhmm(b.start), S.hhmm(b.end)]), [['14:40', '15:45'], ['15:45', '16:40'], ['16:40', '17:20']]);
+});
+
+test('commits about the same work stay one piece', () => {
+  const items = [
+    p(10, 0), c(10, 30, 'feat(leads): add related leads column'),
+    p(11, 0), c(11, 30, 'fix(leads): sort of the related leads column'),
+    p(12, 0), c(12, 30, 'Add apartment image validation rules'),
+    p(13, 0), c(13, 30, 'apartment image validation: naming rules'),
+  ];
+  assert.deepStrictEqual(SPLIT.groupByCommits(items), [0, 0, 0, 0, 2, 2, 2, 2]);
+  // Commits right after each other close the same piece.
+  assert.deepStrictEqual(SPLIT.groupByCommits([p(10, 0), c(10, 30, 'one thing'), c(10, 34, 'another thing'), p(11, 0)]), [0, 0, 0, 1]);
+});
+
+test('pieces are laid out back to back, one block each, in the order the work began', () => {
+  const items = [p(10, 0), p(10, 30), p(11, 0), p(11, 30)];
+  const blocks = SPLIT.layoutGroups({ items, groupOf: [0, 1, 0, 1], start: hm(9, 50), end: hm(11, 40) });
+  assert.deepStrictEqual(blocks.map((b) => [b.group, S.hhmm(b.start), S.hhmm(b.end), b.items]),
+    [[0, '09:50', '10:45', [0, 2]], [1, '10:45', '11:40', [1, 3]]]);
+});
+
+test('a piece shorter than the minimum joins the work around it', () => {
+  const items = [p(10, 0), p(10, 30), p(10, 31), p(10, 40)];
+  const blocks = SPLIT.layoutGroups({ items, groupOf: [0, 0, 1, 0], start: hm(9, 50), end: hm(10, 50) });
+  assert.strictEqual(blocks.length, 1);
+  assert.deepStrictEqual([S.hhmm(blocks[0].start), S.hhmm(blocks[0].end)], ['09:50', '10:50']);
+});
+
+test('the description without AI drops the commit prefix and repeats nothing', () => {
+  const { fallbackDescription } = require('../src/core/match');
+  const evidence = { prompts: [], commits: [
+    { text: 'feat(project-management): enhance project leads filtering and column options' },
+    { text: 'feat(project-management): enhance project leads and related leads functionality' },
+  ] };
+  assert.strictEqual(fallbackDescription({ evidence }), 'Enhance project leads and related leads functionality');
+});
+
+test('the AI splits a session by topic, and its pieces cover the session', async () => {
+  const { describeDrafts } = require('../src/core/ai');
+  const toEv = SPLIT.toEvidence(afternoon, 4);
+  const draft = { id: 'k|1', sessionId: 'k|1', kind: 'work', split: true, start: T1, end: hm(17, 20), projectId: 'p1', autoTask: true, taskId: '', folderName: 'fe', evidence: toEv };
+  const answer = [{ session: 0, pieces: [
+    { items: [0, 1, 2, 3], description: 'Related leads column with filter and sort', taskId: 't1' },
+    // Item 7 (the merge conflict) is left out on purpose: it goes with its neighbours.
+    { items: [4, 5, 6], description: 'Keep applied filters when going back', taskId: 'not-a-task' },
+    { items: [8, 9], description: 'Apartment image validation rules', taskId: null },
+  ] }];
+  const realFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(answer) }] } }] }) });
+  try {
+    const catalog = { projects: [{ id: 'p1', name: 'KeyFinder', tasks: [{ id: 't1', name: 'Projects', status: 'ACTIVE' }, { id: 't2', name: 'Data Mining', status: 'ACTIVE' }] }], recent: [] };
+    const settings = { ai: { enabled: true, apiKey: 'test', model: 'm' }, sessions: opts };
+    const { results } = await describeDrafts({ drafts: [draft], catalog, settings });
+    assert.strictEqual(results.length, 1);
+    assert.deepStrictEqual(results[0].ids, ['k|1']);
+    const parts = results[0].parts;
+    assert.deepStrictEqual(parts.map((x) => x.id), ['k|1#0', 'k|1#1', 'k|1#2']);
+    assert.deepStrictEqual(parts.map((x) => [S.hhmm(x.start), S.hhmm(x.end)]), [['14:40', '15:45'], ['15:45', '16:50'], ['16:50', '17:20']]);
+    assert.strictEqual(parts[0].taskId, 't1');
+    assert.strictEqual(parts[1].taskId, 't2', 'an unknown task id falls back to the task the words match');
+    assert.strictEqual(parts[1].evidence.prompts.length, 3, 'the left-out prompt joins the piece next to it');
+    assert.strictEqual(parts[0].evidence.activity, 4);
+  } finally {
+    global.fetch = realFetch;
+  }
+});
+
+test('fixing overlaps moves entries later and keeps every duration', () => {
+  // The day in the screenshot: the first entry was stretched to 2:00 by hand.
+  const blocks = [
+    { start: hm(14, 40), end: hm(16, 40) },
+    { start: hm(15, 45), end: hm(16, 45) },
+    { start: hm(16, 50), end: hm(18, 0) },
+    { start: hm(18, 0), end: hm(21, 0) }, // waiting, edited by hand
+  ];
+  const out = S.removeOverlaps({ blocks });
+  assert.deepStrictEqual(out.map((b) => `${S.hhmm(b.start)}-${S.hhmm(b.end)}`), ['14:40-16:40', '16:40-17:40', '17:40-18:50', '18:50-21:50']);
+  // Entries already in Clockify do not move; a draft goes after them.
+  const fixed = [{ start: hm(10, 0), end: hm(11, 0) }];
+  const moved = S.removeOverlaps({ blocks: [{ start: hm(10, 30), end: hm(11, 0) }], fixed });
+  assert.deepStrictEqual([S.hhmm(moved[0].start), S.hhmm(moved[0].end)], ['11:00', '11:30']);
+});

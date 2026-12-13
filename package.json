@@ -1,7 +1,7 @@
 {
   "name": "workify",
   "productName": "Workify",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Turns your commits and Claude/Cursor prompts into Clockify time entries",
   "main": "src/main/main.js",
   "private": true,

@@ -38,7 +38,10 @@ async function myEmails(repo, extra) {
   return set;
 }
 
-// Your own commits (all branches, no merges) between from and to, by author time.
+// The commits `git stash` makes ("index on main: 1a2b3c4 …"), which are not work of their own.
+const STASH_SUBJECT = /^(WIP on|index on|untracked files on) [^:]+: [0-9a-f]{7,} /;
+
+// Your own commits (all branches, no merges, no stashes) between from and to, by author time.
 async function collectGit({ repos, from, to, authors = [] }) {
   const events = [];
   const warnings = [];
@@ -48,14 +51,14 @@ async function collectGit({ repos, from, to, authors = [] }) {
       const mine = await myEmails(repo, authors);
       // --since/--until use committer time; widen them and filter on author time below.
       const log = await git([
-        'log', '--all', '--no-merges',
+        'log', '--exclude=refs/stash', '--all', '--no-merges',
         `--since=${new Date(from - DAY).toISOString()}`, `--until=${new Date(to + DAY).toISOString()}`,
         '--pretty=format:%H%x1f%at%x1f%ae%x1f%s%x1e',
       ], repo);
       const seen = new Set();
       for (const rec of log.split('\x1e')) {
         const [hash, at, email, subject] = rec.replace(/^\s+/, '').split('\x1f');
-        if (!hash || !subject) continue;
+        if (!hash || !subject || STASH_SUBJECT.test(subject)) continue;
         const time = Number(at) * 1000;
         if (!(time >= from && time < to)) continue;
         if (mine.size && !mine.has((email || '').toLowerCase())) continue;

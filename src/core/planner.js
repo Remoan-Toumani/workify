@@ -5,6 +5,7 @@ const { collectCursor } = require('./collectors/cursor');
 const { collectGit, gitTop } = require('./collectors/git');
 const { buildSessions } = require('./sessions');
 const { suggestProject, guessTask, fallbackDescription } = require('./match');
+const { groupByCommits, layoutGroups, evidenceItems, toEvidence } = require('./split');
 const { iso } = require('./clockify');
 const S = require('./shared');
 const { normPath, pathKey, isUnder, redact, oneLine } = require('./util');
@@ -85,8 +86,10 @@ function toDraft(session, resolve, catalog, projectsById, tagIds) {
   const { mapping } = resolve(session.project);
   const prompts = session.events.filter((e) => e.kind === 'prompt');
   const commits = session.events.filter((e) => e.kind === 'commit');
+  const id = `${pathKey(session.project)}|${session.start}`;
   const draft = {
-    id: `${pathKey(session.project)}|${session.start}`,
+    id,
+    sessionId: id, // shared by the entries one session is split into
     kind: 'work',
     projectPath: session.project,
     folderName: path.basename(session.project),
@@ -126,6 +129,30 @@ function toDraft(session, resolve, catalog, projectsById, tagIds) {
   return draft;
 }
 
+// Splits a session's draft at its commits (see split.js), one entry per piece of work.
+// The AI can regroup these later by topic; this is what is left when it cannot.
+function splitDraft(draft, o, project, catalog) {
+  const items = evidenceItems(draft.evidence);
+  const blocks = layoutGroups({
+    items, groupOf: groupByCommits(items), start: draft.start, end: draft.end,
+    minMs: o.minMinutes * S.MIN, stepMs: o.roundMinutes * S.MIN,
+  });
+  if (blocks.length < 2) return [draft];
+  return blocks.map((b, k) => {
+    const part = {
+      ...draft,
+      id: `${draft.sessionId}#${k}`,
+      start: b.start,
+      end: b.end,
+      tagIds: [...draft.tagIds],
+      evidence: toEvidence(b.items.map((i) => items[i]), k === 0 ? draft.evidence.activity : 0),
+    };
+    part.description = fallbackDescription(part);
+    if (part.autoTask && project) part.taskId = guessTask(part, project, catalog.recent);
+    return part;
+  });
+}
+
 /**
  * Builds the draft time entries for one logical day: work sessions found in
  * Claude Code, Cursor and git, plus "waiting for tasks" to reach the daily target.
@@ -153,7 +180,10 @@ async function planDay({ date, settings, catalog, clockify, ledger = {} }) {
   const projectsById = new Map(catalog.projects.map((p) => [p.id, p]));
   const knownTags = new Set(catalog.tags.map((t) => t.id));
   const defaultTags = (ids) => (ids || []).filter((id) => knownTags.has(id));
-  const drafts = sessions.map((s) => toDraft(s, resolve, catalog, projectsById, defaultTags(settings.tags.work)));
+  const drafts = sessions.flatMap((s) => {
+    const d = toDraft(s, resolve, catalog, projectsById, defaultTags(settings.tags.work));
+    return splitDraft(d, settings.sessions, projectsById.get(d.projectId), catalog);
+  });
 
   const existing = (await clockify.timeEntries(catalog.workspaceId, catalog.user.id, window.from, window.to)).map((e) => {
     const p = projectsById.get(e.projectId);
@@ -174,12 +204,14 @@ async function planDay({ date, settings, catalog, clockify, ledger = {} }) {
   for (const d of drafts) {
     if (ledger[d.id]) {
       d.selected = false;
+      d.inClockify = true;
       d.note = 'Already sent to Clockify';
       continue;
     }
     const covered = existing.reduce((sum, e) => sum + S.overlap(d, e), 0);
     if (covered >= (d.end - d.start) / 2) {
       d.selected = false;
+      d.inClockify = true;
       d.note = 'Overlaps an entry already in Clockify';
     }
   }
@@ -231,4 +263,4 @@ async function pushDrafts({ drafts, clockify, workspaceId }) {
   return results;
 }
 
-module.exports = { planDay, pushDrafts, entryBody, makeResolver, mergeSubfolders };
+module.exports = { planDay, pushDrafts, entryBody, makeResolver, mergeSubfolders, splitDraft };

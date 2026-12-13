@@ -165,6 +165,30 @@ function overlapsWith(d) {
   return others.filter((x) => S.overlap(d, x) > 0);
 }
 
+// Moves overlapping ticked entries later so none overlaps another, keeping every duration.
+// Entries already in Clockify stay where they are; the automatic waiting entry is placed again after.
+function fixOverlaps() {
+  const w = waitingDraft();
+  const movable = state.plan.drafts.filter((d) => d.selected && !(d === w && !w.manual));
+  const next = S.removeOverlaps({ blocks: movable, fixed: state.plan.existing });
+  let moved = 0;
+  movable.forEach((d, i) => {
+    if (next[i].start === d.start) return;
+    d.start = next[i].start;
+    d.end = next[i].end;
+    if (d.kind === 'work') d.touched = true;
+    moved++;
+  });
+  recalcWaiting();
+  const late = state.plan.drafts.filter((d) => d.selected && d.end > state.plan.window.to).length;
+  const still = state.plan.drafts.some((d) => overlapsWith(d).length);
+  if (late) toast(`${late > 1 ? `${late} entries now end` : 'An entry now ends'} after the day ends (${S.hhmm(state.plan.window.to)}). Shorten something to make room.`, 'error');
+  else if (still) toast('Some entries still overlap. Change their times by hand.', 'error');
+  else if (moved) toast(`Moved ${moved} ${moved > 1 ? 'entries' : 'entry'} so nothing overlaps. Every duration stayed the same.`);
+  else toast('Nothing overlaps.');
+  render();
+}
+
 function totals() {
   const work = workDrafts().filter((d) => d.selected).reduce((s, d) => s + dur(d), 0);
   const w = waitingDraft();
@@ -228,30 +252,46 @@ function goToDate(date) {
 
 // ---------- actions ----------
 
+// The AI may split a session again by topic, unless you changed one of its entries:
+// then it only rewrites the descriptions you have not edited, one entry at a time.
 async function describe(auto = false) {
   const plan = state.plan;
-  const drafts = workDrafts().filter((d) => !d.userEdited);
+  const work = workDrafts();
+  const locked = new Set(work.filter((d) => d.touched || d.inClockify).map((d) => d.sessionId));
+  const drafts = work
+    .filter((d) => !d.userEdited && !d.inClockify)
+    .map((d) => ({ ...d, split: !locked.has(d.sessionId) }));
   if (!drafts.length) return;
   state.busy = 'ai';
   render();
   try {
     const { model, results } = await api.describe(drafts);
     if (state.plan !== plan) return;
+    let added = 0;
     for (const r of results) {
-      const d = plan.drafts.find((x) => x.id === r.id);
-      if (!d || d.userEdited) continue;
-      if (r.description) d.description = r.description;
-      if (r.taskId && d.autoTask) d.taskId = r.taskId;
-      d.ai = true;
+      const old = r.ids.map((id) => plan.drafts.find((x) => x.id === id));
+      // Skip a session you changed while the AI was writing.
+      if (old.some((d) => !d || d.touched || d.userEdited)) continue;
+      const first = old[0];
+      const parts = r.parts.map((p) => ({ ...first, ...p, taskId: p.taskId || first.taskId, tagIds: [...first.tagIds], ai: true }));
+      plan.drafts.splice(plan.drafts.indexOf(first), 1, ...parts);
+      for (const d of old.slice(1)) plan.drafts.splice(plan.drafts.indexOf(d), 1);
+      for (const d of old) state.open.delete(d.id);
+      added += parts.length - old.length;
     }
+    recalcWaiting();
     const usedFallback = model !== state.settings.ai.model;
-    if (!auto || usedFallback) {
+    const split = added !== 0 ? ` The work is now in ${workDrafts().length} entries.` : '';
+    if (!auto || usedFallback || split) {
       toast(usedFallback
-        ? `${state.settings.ai.model} was busy, so ${model} wrote the descriptions. Check them before sending.`
-        : 'Descriptions written by AI. Check them before sending.');
+        ? `${state.settings.ai.model} was busy, so ${model} wrote the descriptions.${split} Check them before sending.`
+        : `Descriptions written by AI.${split} Check them before sending.`);
     }
   } catch (e) {
-    toast(errMsg(e), 'error');
+    const busy = /Gemini (429|500|503|504)\b/.test(errMsg(e));
+    toast(busy
+      ? 'Gemini is busy or out of free requests right now, so the entries are split by your commits. Try “Write descriptions with AI” again in a few minutes.'
+      : errMsg(e), 'error');
   } finally {
     state.busy = '';
     render();
@@ -520,7 +560,10 @@ function timeCell(d) {
   const sh = state.settings.day.startHour;
   const changed = () => {
     if (d.kind === 'waiting') d.manual = true;
-    else recalcWaiting();
+    else {
+      d.touched = true;
+      recalcWaiting();
+    }
     render();
   };
   const set = (key) => (v) => {
@@ -558,7 +601,7 @@ function autoGrow(el) {
 function descInput(d) {
   return h('textarea', {
     class: 'desc-input', rows: 2, value: d.description, placeholder: 'What did you work on?', spellcheck: 'false',
-    oninput: (e) => { d.description = e.target.value; d.userEdited = true; autoGrow(e.target); },
+    oninput: (e) => { d.description = e.target.value; d.userEdited = true; d.touched = true; autoGrow(e.target); },
   });
 }
 
@@ -578,11 +621,23 @@ function draftRow(d) {
   const selectedButNoProject = d.selected && !d.projectId;
   const row = h('tr', { class: [d.selected ? '' : 'off', selectedButNoProject ? 'invalid' : '', d.kind].join(' ') },
     h('td', { class: 'check' }, h('input', { type: 'checkbox', checked: d.selected, title: 'Send this entry',
-      onchange: (e) => { d.selected = e.target.checked; if (d.kind === 'waiting') d.userUnchecked = !d.selected; else recalcWaiting(); render(); } })),
+      onchange: (e) => { d.selected = e.target.checked; d.touched = true; if (d.kind === 'waiting') d.userUnchecked = !d.selected; else recalcWaiting(); render(); } })),
     timeCell(d),
     h('td', { class: 'project' },
-      projectSelect(d.projectId, (v) => { d.projectId = v; d.taskId = ''; d.suggested = false; d.billable = !!(projectById(v) || {}).billable; if (v && d.kind === 'work' && !d.mapped) d.pickedByHand = true; render(); }),
-      taskSelect(d.projectId, d.taskId, (v) => { d.taskId = v; d.autoTask = false; render(); }, d.autoTask ? 'No task (pick one)' : 'No task'),
+      projectSelect(d.projectId, (v) => {
+        // The parts of one session come from the same folder, so they move together.
+        const same = d.kind === 'work' ? workDrafts().filter((x) => x.sessionId === d.sessionId && x.projectId === d.projectId) : [d];
+        for (const x of same) {
+          x.projectId = v;
+          x.taskId = '';
+          x.suggested = false;
+          x.touched = true;
+          x.billable = !!(projectById(v) || {}).billable;
+          if (v && x.kind === 'work' && !x.mapped) x.pickedByHand = true;
+        }
+        render();
+      }),
+      taskSelect(d.projectId, d.taskId, (v) => { d.taskId = v; d.autoTask = false; d.touched = true; render(); }, d.autoTask ? 'No task (pick one)' : 'No task'),
       d.kind === 'work' && !d.mapped ? h('div', { class: 'folder-actions' },
         d.suggested ? h('span', { class: 'badge' }, 'Suggested') : null,
         d.projectId ? h('button', { class: 'link', onclick: () => rememberFolder(d) }, `Always use for ${d.folderName}`) : null,
@@ -594,7 +649,10 @@ function draftRow(d) {
         d.kind === 'work' ? h('span', { class: 'folder', title: d.projectPath }, d.folderName) : h('span', { class: 'folder' }, 'Waiting for tasks'),
         d.ai ? h('span', { class: 'badge ai' }, 'AI') : null,
         d.note ? h('span', { class: 'note' }, d.note) : null,
-        overlapsWith(d).slice(0, 1).map((o) => h('span', { class: 'note clash' }, `Overlaps ${S.hhmm(o.start)}–${S.hhmm(o.end)}`)))),
+        overlapsWith(d).slice(0, 1).map((o) => [
+          h('span', { class: 'note clash' }, `Overlaps ${S.hhmm(o.start)}–${S.hhmm(o.end)}`),
+          h('button', { class: 'link fix-times', title: 'Move entries later so none overlaps. Durations stay the same.', onclick: fixOverlaps }, 'Fix times'),
+        ]))),
     h('td', { class: 'source' }, evidenceSummary(d)));
   // Coloured edge in the project's Clockify colour.
   const project = projectById(d.projectId);

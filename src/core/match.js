@@ -1,6 +1,7 @@
 'use strict';
 const path = require('path');
 const { tokens, oneLine } = require('./util');
+const { similarCommits, stripPrefix } = require('./split');
 
 // Suggests a Clockify project for a folder by name, preferring projects you log to often.
 function suggestProject(folder, catalog) {
@@ -46,10 +47,18 @@ function guessTask(draft, project, recent = []) {
   return general ? general.id : '';
 }
 
-// Description without AI: commit subjects, else the first prompt.
+// Description without AI: commit subjects without their "feat(scope):" prefix, else the
+// first prompt. Of commits about the same work, only the latest is kept.
 function fallbackDescription(draft) {
-  const subjects = [...new Set(draft.evidence.commits.map((c) => c.text))];
-  if (subjects.length) return oneLine(subjects.join('; '), 160);
+  const subjects = [];
+  for (const c of draft.evidence.commits) {
+    const s = stripPrefix(c.text);
+    const entry = { raw: c.text, text: s.charAt(0).toUpperCase() + s.slice(1) };
+    const k = subjects.findIndex((x) => similarCommits(x.raw, c.text));
+    if (k === -1) subjects.push(entry);
+    else subjects[k] = entry;
+  }
+  if (subjects.length) return oneLine(subjects.map((x) => x.text).join('; '), 160);
   const first = draft.evidence.prompts[0];
   if (first) return oneLine(first.text.split('\n')[0], 120);
   return 'Development work';

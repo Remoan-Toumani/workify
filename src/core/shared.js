@@ -93,5 +93,30 @@
     return { need, start, end };
   }
 
-  return { MIN, HOUR, pad, ymd, dayWindow, logicalToday, addDays, atTime, hhmm, fmtDur, fmtHM, parseDuration, overlap, placeWaiting };
+  // Moves blocks later, keeping their lengths, until none overlaps another block or a fixed
+  // one (an entry already in Clockify). Blocks are placed in start order, each at the first
+  // free time from its own start. Returns the new { start, end } of each block, in input order.
+  function removeOverlaps({ blocks, fixed = [] }) {
+    const taken = fixed.map((f) => ({ start: f.start, end: f.end }));
+    const out = blocks.map((b) => ({ start: b.start, end: b.end }));
+    const order = out.map((_, i) => i).sort((a, b) => out[a].start - out[b].start || a - b);
+    for (const i of order) {
+      const len = out[i].end - out[i].start;
+      let start = out[i].start;
+      for (let moved = true; moved;) {
+        moved = false;
+        for (const t of taken) {
+          if (start < t.end && start + len > t.start) {
+            start = t.end;
+            moved = true;
+          }
+        }
+      }
+      out[i] = { start, end: start + len };
+      taken.push(out[i]);
+    }
+    return out;
+  }
+
+  return { MIN, HOUR, pad, ymd, dayWindow, logicalToday, addDays, atTime, hhmm, fmtDur, fmtHM, parseDuration, overlap, placeWaiting, removeOverlaps };
 });

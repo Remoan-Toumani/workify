@@ -56,9 +56,10 @@ src/
       cursor.js         Cursor chat database -> events
       git.js            git log -> events; repository root lookup
     sessions.js         Events -> work sessions
+    split.js            A session -> pieces of work (by commits, or by the AI's grouping)
     match.js            Project suggestion, task guess, fallback description
     planner.js          Builds a day's drafts; sends drafts to Clockify
-    ai.js               Gemini descriptions and task picking
+    ai.js               Gemini: splits sessions by topic, writes descriptions, picks tasks
     detect.js           Folders used recently (for Settings)
   main/
     main.js             Electron main process: window, tray, IPC, reminder, startup
@@ -108,7 +109,7 @@ All file access, network calls and secrets stay in the main process. The rendere
 | `settings:save` | `saveSettings(s)` | Saves; an empty key field means "keep the saved key" |
 | `catalog:get` | `getCatalog(refresh)` | User, workspaces, projects with tasks, tags, recent entries (cached) |
 | `plan:day` | `planDay(date)` | Builds the drafts for a logical day |
-| `plan:describe` | `describe(drafts)` | Gemini descriptions and task picks → `{ model, results }` |
+| `plan:describe` | `describe(drafts)` | Gemini split, descriptions and task picks → `{ model, results: [{ ids, parts }] }` |
 | `plan:push` | `push(drafts)` | Creates the entries in Clockify and records them in the ledger |
 | `entries:list` | `listEntries(page, size)` | One page of your Clockify entries, newest first |
 | `entries:create` | `createEntry(entry)` | Creates one manual entry |
@@ -134,6 +135,7 @@ resolve     cwd → project folder                    deepest folder mapping, el
 sessions    buildSessions()                         see the rules below
    │
 drafts      one draft per session                   project, task, tags, billable, fallback description
+            splitDraft()                            split at commits into pieces of work (see below)
             existing Clockify entries of the day    a draft ≥ 50 % covered by them, or in the ledger, is unticked
             waiting draft                           placeWaiting() fills up to the target
 ```
@@ -149,11 +151,24 @@ All values come from `settings.sessions` and can be changed in Settings.
 - Sessions of different projects never overlap: a later session starts where the earlier one ends. If less than 15 minutes would remain, it is dropped and reported as a warning.
 - "Activity" events (Claude replying or running tools) extend sessions like prompts do, but carry no text.
 
+### Splitting a session into pieces of work (`split.js`)
+
+One session often holds several unrelated pieces of work (a column in one table, then filters in another module, then upload rules). Each piece becomes its own entry. There are two ways to group a session's prompts and commits, and one way to lay the groups out in time.
+
+- **By commits (`groupByCommits`, no AI).** Used when the day is planned, so it is also what is left when the AI is off, busy or out of free requests. Each commit closes a piece, and the prompts before it belong to it. A commit within 15 minutes of the previous one, with no prompt between them, joins its piece. Prompts after the last commit form a piece of their own. Pieces whose commits are about the same work are joined (`similarCommits`: the same conventional-commit scope, like `feat(leads):`, or at least 60 % of the words of the shorter subject in common).
+- **By topic (AI).** See [AI descriptions](#ai-descriptions-gemini). The AI regroups the whole session and may join or split what the commits suggested.
+- **Layout (`layoutGroups`).** Consecutive items of one group form a run. A run lasts until halfway to the next run (rounded to 5 minutes); the first run starts at the session start and the last ends at the session end. A group's length is the sum of its runs. A group shorter than `minMinutes` (or beyond the 5th or 6th piece) joins the group worked on just before it. The groups are then placed back to back from the session start, in the order the work began. The total time of the session never changes, and no piece is repeated.
+
+Parts of a split session get ids `sessionId#0`, `sessionId#1`, … and share `sessionId`. A session that stays whole keeps `id === sessionId`.
+
+Git's own stash commits (`index on …`, `untracked files on …`, `WIP on …`) are not work. `git log` runs with `--exclude=refs/stash`, and the subjects are filtered as well.
+
 ### Draft fields
 
 | Field | Meaning |
 |---|---|
-| `id` | `projectKey|start` for work, `waiting|date` for waiting. Also the ledger key. |
+| `id` | `projectKey|start` for work (`…#k` for the parts of a split session), `waiting|date` for waiting. Also the ledger key. |
+| `sessionId` | `projectKey|start` of the session the draft comes from. Parts of one session share it. |
 | `kind` | `work` or `waiting` |
 | `projectPath`, `folderName` | The project folder |
 | `start`, `end` | Epoch milliseconds |
@@ -163,15 +178,16 @@ All values come from `settings.sessions` and can be changed in Settings.
 | `tagIds` | `settings.tags.work`, or `settings.tags.waiting` for the waiting draft |
 | `mapped` | The folder has a mapping |
 | `selected`, `note` | Ticked or not, and why not |
+| `inClockify` | Already sent (ledger) or ≥ 50 % covered by entries in Clockify |
 | `evidence` | `{ prompts: [{time, source, text}], commits: [{time, hash, text}], activity }`. Text is redacted and cut to one line. |
 
-The renderer adds UI flags: `userEdited` (description typed by hand, AI leaves it alone), `ai`, `manual` (waiting times edited by hand), `userUnchecked`.
+The renderer adds UI flags: `userEdited` (description typed by hand, AI leaves it alone), `touched` (anything changed by hand: description, times, project, task, tick; the AI no longer splits that session again), `ai`, `manual` (waiting times edited by hand), `userUnchecked`. Changing the project of one part changes it for every part of the session with the same project.
 
 ### Choosing project, task and description (`match.js`)
 
 - **Project suggestion:** the folder name is split into tokens and matched against project names. Projects you logged to recently rank higher. With no match the draft starts unticked as a "New folder".
 - **Task guess (no AI):** task-name tokens are matched against the prompt and commit text, with URLs and paths removed first. With no match it takes the task you used most recently in that project, then a task called "General".
-- **Fallback description:** the commit subjects joined with `;`, else the first line of the first prompt.
+- **Fallback description:** the commit subjects without their `type(scope):` prefix, joined with `;` (of similar commits only the latest is kept), else the first line of the first prompt.
 
 ### Waiting for tasks (`shared.placeWaiting`)
 
@@ -215,7 +231,7 @@ Older Cursor versions have no `composerHeaders` table and keep `conversation[]` 
 
 - Repositories: the git roots of every folder used that day, plus every mapped folder that is not excluded.
 - `gitTop(dir)` runs `git rev-parse --path-format=absolute --show-toplevel --git-common-dir`. A worktree resolves to its main repository. Results are cached.
-- `git log --all --no-merges --since/--until` (widened by a day) `--pretty=%H %at %ae %s`. Commits are then filtered by author time inside the window and by author email (`settings.authorEmails` plus the repository's `user.email`). The same commit on several branches (same author time and subject) counts once.
+- `git log --exclude=refs/stash --all --no-merges --since/--until` (widened by a day) `--pretty=%H %at %ae %s`. Commits are then filtered by author time inside the window and by author email (`settings.authorEmails` plus the repository's `user.email`). The same commit on several branches (same author time and subject) counts once.
 - Every git call uses `windowsHide: true`, so no console windows flash.
 
 ## Clockify integration
@@ -245,10 +261,13 @@ Older Cursor versions have no `composerHeaders` table and keep `conversation[]` 
 `src/core/ai.js`.
 
 - Request: `POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`, header `x-goog-api-key`, `responseMimeType: application/json`, `temperature: 0.2`. One request covers all the work drafts of a day.
-- Per session it sends the project name, minutes, up to 25 prompt texts (220 characters each, already redacted), up to 25 commit subjects, and the list of active tasks when the task is not fixed by a mapping. It also sends up to 15 of your recent descriptions as style examples.
-- Answer: `[{ i, description, taskId|null }]`. A `taskId` not in that session's task list is ignored.
+- **What it is asked about.** The renderer sends the work drafts you have not edited, each with `split: true` unless you changed something in its session. The parts of an unchanged session are joined back into one session the AI may split again (up to 5 pieces). Every other draft is asked about alone, with `maxPieces: 1`: the AI only rewrites its description and task.
+- Per session it sends the project name, the time range, `maxPieces`, up to 80 items in time order (`{ id, at, type: prompt|commit, text }`, prompt text cut to 220 characters and already redacted), and the list of active tasks when the task is not fixed by a mapping. It also sends up to 15 of your recent descriptions as style examples.
+- The instructions: split only for clearly different features or areas; commits are the strongest signal, and commits about the same work are one piece; housekeeping (branches, stash, merge conflicts, pushing, "summarize") goes with the work it serves.
+- Answer: `[{ session, pieces: [{ items, description, taskId|null }] }]`. `assignItems` gives each item to the first piece that lists it; items left out go with their nearest placed neighbour. `layoutGroups` then turns the pieces into times. A `taskId` not in the session's task list is replaced by the word-match guess.
+- Result: `{ ids, parts }` per session. The renderer replaces the drafts in `ids` with `parts`, which keep the project, tags and tick of the first draft. It skips a session you changed while the AI was writing.
 - **Models**: `settings.ai.model` (default `gemini-flash-latest`), then `settings.ai.fallbackModel` (default `gemini-flash-lite-latest`). Each model gets 2 attempts 1.5 s apart. A busy model, a rate limit, a network error or an unreadable answer moves on to the next model; 404 skips the model at once. 400, 401 and 403 stop right away.
-- The renderer tells you when the fallback model wrote the descriptions, and never overwrites a description you typed.
+- The renderer tells you when the fallback model wrote the descriptions, and never overwrites a description you typed. When every model is busy or out of free requests, it says so and the split by commits stays.
 
 ## Main process
 
@@ -343,7 +362,7 @@ Main settings groups (see `src/core/defaults.js`):
 
 ## Testing and dev tools
 
-- `npm test` runs `test/core.test.js`: session building, waiting placement, day boundaries, duration parsing, redaction, path normalisation, tag learning, subfolder merging, folder exclusion and settings merging. The tests touch no network and no real data.
+- `npm test` runs `test/core.test.js`: session building, waiting placement, day boundaries, duration parsing, redaction, path normalisation, tag learning, subfolder merging, folder exclusion, settings merging, and splitting a session (by commits, and by a canned Gemini answer with `fetch` stubbed). The tests touch no network and no real data.
 - `scripts/dry-run.cjs <date>` prints the plan of a day from your real data, with no UI. It sends nothing.
 - **Screenshot mode** for checking the UI without clicking:
 
@@ -367,5 +386,5 @@ Main settings groups (see `src/core/defaults.js`):
 - **Time inputs**: `<input type="time">` follows the Windows clock format (often AM/PM) whatever the app language, so the app uses its own 24-hour text fields.
 - **safeStorage**: Electron 45 deprecates the synchronous `safeStorage` calls. `store.js` uses the `…Async` versions.
 - **Renderer globals**: `contextBridge` defines `api` on `window`. Declaring `const api` in `app.js` throws "Identifier 'api' has already been declared".
-- **Overlaps**: hand-edited durations can overlap. The Day page marks them and warns before sending, but does not block, because Clockify accepts overlapping entries.
+- **Overlaps**: hand-edited durations can overlap. The Day page marks them and warns before sending, but does not block, because Clockify accepts overlapping entries. Next to each mark, **Fix times** (`fixOverlaps`, using `shared.removeOverlaps`) moves the ticked entries later, in start order, each to the first free time from its own start, so nothing overlaps. Every duration stays the same, entries already in Clockify never move, and an automatic waiting entry is placed again afterwards (one edited by hand moves like the others). If an entry would then end after the day ends, it says so.
 - **Logical day vs calendar day**: the Day page uses the 05:00 logical day. The Tracker page and its history use calendar dates, as Clockify does.
