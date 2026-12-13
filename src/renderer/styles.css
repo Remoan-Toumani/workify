@@ -485,3 +485,55 @@ label.check { display: inline-flex; align-items: center; gap: 8px; cursor: point
 .update-progress i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #4f46e5, #7c3aed); transition: width .3s ease; }
 .update-bar.installing .update-progress i { animation: update-pulse 1.2s ease-in-out infinite; }
 @keyframes update-pulse { 50% { opacity: .55; } }
+
+/* ---------- merge dialog ---------- */
+
+.day-actions { display: flex; gap: 8px; }
+.modal {
+  position: fixed; inset: 0; z-index: 28;
+  display: grid; place-items: start center; padding: 72px 20px 20px;
+  background: rgba(16, 24, 40, .34); backdrop-filter: blur(2px);
+  animation: fade-in .15s ease-out;
+}
+.modal[hidden] { display: none; }
+@keyframes fade-in { from { opacity: 0; } }
+.modal-card {
+  width: min(760px, 100%); max-height: calc(100vh - 100px);
+  display: flex; flex-direction: column;
+  background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+  box-shadow: 0 24px 64px rgba(16, 24, 40, .24);
+  animation: pop .18s ease-out;
+}
+.modal-head { display: flex; align-items: flex-start; gap: 14px; padding: 20px 16px 16px 20px; }
+.modal-icon {
+  flex: none; width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; color: #fff;
+  background: linear-gradient(135deg, #4f46e5, #7c3aed 55%, #db2777);
+}
+.modal-title { flex: 1; min-width: 0; }
+.modal-title h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.modal-title p { margin: 4px 0 0; font-size: 13px; line-height: 1.45; }
+.modal-head .btn.icon { font-size: 22px; color: var(--muted); margin-top: -4px; }
+
+.merge-list {
+  margin: 0; padding: 12px 16px; min-width: 0; min-height: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 8px;
+  border: 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: #fafbfc;
+}
+.merge-row {
+  display: flex; align-items: flex-start; gap: 14px; padding: 12px 14px; cursor: pointer;
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+  transition: background .12s, border-color .12s, box-shadow .12s;
+}
+.merge-row:hover { border-color: var(--border-strong); }
+.merge-row.picked { background: var(--accent-soft); border-color: #c7cbfb; box-shadow: 0 0 0 1px #c7cbfb; }
+.merge-row input { margin-top: 1px; flex: none; }
+.merge-list:disabled .merge-row { cursor: default; opacity: .7; }
+.merge-time { width: 92px; flex: none; display: flex; flex-direction: column; gap: 2px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.merge-time strong { font-weight: 600; }
+.merge-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.merge-desc { font-size: 14px; line-height: 1.4; }
+.merge-sub { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12.5px; color: var(--muted); }
+.modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px 14px 20px; }
+.modal-sum { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.modal-sum strong { font-size: 14px; }
+.modal-actions { display: flex; gap: 8px; flex: none; }

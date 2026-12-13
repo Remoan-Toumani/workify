@@ -167,7 +167,8 @@ function overlapsWith(d) {
 
 // Moves overlapping ticked entries later so none overlaps another, keeping every duration.
 // Entries already in Clockify stay where they are; the automatic waiting entry is placed again after.
-function fixOverlaps() {
+// Returns how many entries moved.
+function settleOverlaps() {
   const w = waitingDraft();
   const movable = state.plan.drafts.filter((d) => d.selected && !(d === w && !w.manual));
   const next = S.removeOverlaps({ blocks: movable, fixed: state.plan.existing });
@@ -180,6 +181,11 @@ function fixOverlaps() {
     moved++;
   });
   recalcWaiting();
+  return moved;
+}
+
+function fixOverlaps() {
+  const moved = settleOverlaps();
   const late = state.plan.drafts.filter((d) => d.selected && d.end > state.plan.window.to).length;
   const still = state.plan.drafts.some((d) => overlapsWith(d).length);
   if (late) toast(`${late > 1 ? `${late} entries now end` : 'An entry now ends'} after the day ends (${S.hhmm(state.plan.window.to)}). Shorten something to make room.`, 'error');
@@ -213,6 +219,7 @@ async function loadCatalog(refresh = false) {
 }
 
 async function loadDay() {
+  if (mergeDialog) mergeDialog.close(true);
   const req = ++state.req;
   state.tab = 'day';
   state.plan = null;
@@ -313,7 +320,7 @@ async function push() {
   state.busy = 'push';
   render();
   try {
-    const payload = list.map((d) => ({ id: d.id, start: d.start, end: d.end, projectId: d.projectId, taskId: d.taskId, description: d.description, billable: d.billable, tagIds: d.tagIds }));
+    const payload = list.map((d) => ({ id: d.id, mergedIds: d.mergedIds, start: d.start, end: d.end, projectId: d.projectId, taskId: d.taskId, description: d.description, billable: d.billable, tagIds: d.tagIds }));
     const results = await api.push(payload);
     const failed = results.filter((r) => !r.ok);
     if (failed.length) toast(`${results.length - failed.length} sent, ${failed.length} failed: ${failed[0].error}`, 'error');
@@ -345,6 +352,172 @@ async function ignoreFolder(d) {
   recalcWaiting();
   toast(`${d.folderName} is excluded. You can include it again in Settings → Excluded folders.`);
   render();
+}
+
+// ---------- merge entries ----------
+
+const MERGE_ICON = 'M4 2.5v2.5c0 2.5 4 3 4 6v2.5M12 2.5v2.5c0 2.5-4 3-4 6';
+// Work entries that can still be merged: not sent to Clockify yet, in time order.
+const mergeable = () => workDrafts().filter((d) => !d.inClockify).sort((a, b) => a.start - b.start);
+const longest = (a, b) => (dur(b) > dur(a) ? b : a);
+let mergeDialog = null; // the open merge dialog: { close(force) }
+
+// The picked entries' own descriptions joined, for when the AI cannot write one.
+function joinedDescription(list) {
+  const seen = new Set();
+  return list.map((d) => (d.description || '').trim())
+    .filter((t) => t && !seen.has(t.toLowerCase()) && seen.add(t.toLowerCase()))
+    .join('; ');
+}
+
+// Replaces the picked entries with one. It starts where the first one starts and lasts as
+// long as all of them together; the longest one gives the project, task and folder.
+// Ticked entries in its way move later. Returns how many moved.
+function mergeDrafts(list, { description, taskId, ai }) {
+  const plan = state.plan;
+  const base = list.reduce(longest);
+  const total = list.reduce((s, d) => s + dur(d), 0);
+  const evidence = (key) => list.flatMap((d) => (d.evidence ? d.evidence[key] : [])).sort((a, b) => a.time - b.time);
+  const mergedIds = list.flatMap((d) => d.mergedIds || [d.id]);
+  const merged = {
+    ...base,
+    id: mergedIds.join('+'),
+    mergedIds, // recorded as sent with it, so a new scan does not offer them again
+    start: list[0].start,
+    end: list[0].start + total,
+    description,
+    taskId: taskId || base.taskId,
+    tagIds: [...new Set(list.flatMap((d) => d.tagIds))],
+    evidence: {
+      prompts: evidence('prompts'),
+      commits: evidence('commits'),
+      activity: list.reduce((s, d) => s + ((d.evidence && d.evidence.activity) || 0), 0),
+    },
+    selected: list.some((d) => d.selected),
+    touched: true,
+    userEdited: true, // "Write descriptions with AI" leaves its description alone
+    ai,
+    note: '',
+  };
+  plan.drafts.splice(plan.drafts.indexOf(list[0]), 1, merged);
+  plan.drafts = plan.drafts.filter((d) => !list.includes(d));
+  for (const d of list) state.open.delete(d.id);
+  recalcWaiting();
+  return overlapsWith(merged).length ? settleOverlaps() : 0;
+}
+
+function openMerge() {
+  const list = mergeable();
+  const picked = new Set();
+  const s = state.settings;
+  const aiReady = s.ai.enabled && s.hasAiKey;
+  const modal = $('#modal');
+  let busy = false;
+  let closed = false;
+
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  function close(force = false) {
+    if (closed || (busy && !force)) return;
+    closed = true;
+    modal.hidden = true;
+    modal.replaceChildren();
+    document.removeEventListener('keydown', onKey);
+    mergeDialog = null;
+  }
+
+  const projectLabel = (d) => {
+    const p = projectById(d.projectId);
+    const t = p && p.tasks.find((x) => x.id === d.taskId);
+    return [p ? p.name : d.folderName, t ? t.name : ''].filter(Boolean).join(' / ');
+  };
+
+  const rows = h('fieldset', { class: 'merge-list' }, list.map((d) => {
+    const row = h('label', { class: `merge-row ${d.selected ? '' : 'off'}` },
+      h('input', { type: 'checkbox', onchange: (e) => {
+        if (e.target.checked) picked.add(d);
+        else picked.delete(d);
+        row.classList.toggle('picked', e.target.checked);
+        paint();
+      } }),
+      h('span', { class: 'merge-time' }, h('strong', null, `${S.hhmm(d.start)}–${S.hhmm(d.end)}`), h('span', { class: 'muted' }, S.fmtHM(dur(d)))),
+      h('span', { class: 'merge-main' },
+        h('span', { class: 'merge-desc' }, d.description || h('span', { class: 'muted' }, 'No description')),
+        h('span', { class: 'merge-sub' }, dotEl((projectById(d.projectId) || {}).color), projectLabel(d),
+          h('span', null, '·'), evidenceText(d), d.selected ? null : h('span', { class: 'badge' }, 'Unticked'))));
+    return row;
+  }));
+
+  const foot = h('div', { class: 'modal-foot' });
+  function paint() {
+    const sel = list.filter((d) => picked.has(d));
+    const total = sel.reduce((sum, d) => sum + dur(d), 0);
+    let hint = 'Pick at least 2 entries.';
+    if (sel.length >= 2) {
+      hint = new Set(sel.map((d) => d.projectId)).size > 1
+        ? `They are in different projects. The merged entry goes to ${projectLabel(sel.reduce(longest))}, the longest one.`
+        : `One entry from ${S.hhmm(sel[0].start)} to ${S.hhmm(sel[0].start + total)}, in ${projectLabel(sel.reduce(longest))}.`;
+    }
+    foot.replaceChildren(
+      h('div', { class: 'modal-sum' },
+        h('strong', null, sel.length ? `${plural(sel.length, 'entry', 'entries')} · ${S.fmtDur(total)}` : 'Nothing picked yet'),
+        h('span', { class: 'muted small' }, hint)),
+      h('div', { class: 'modal-actions' },
+        h('button', { class: 'btn', disabled: busy, onclick: () => close() }, 'Cancel'),
+        h('button', { class: 'btn primary', disabled: busy || sel.length < 2, onclick: run },
+          busy ? (aiReady ? 'Writing description…' : 'Merging…') : sel.length >= 2 ? `Merge ${sel.length} entries` : 'Merge')));
+  }
+
+  async function run() {
+    const sel = list.filter((d) => picked.has(d));
+    const plan = state.plan;
+    const base = sel.reduce(longest);
+    busy = true;
+    rows.disabled = true;
+    paint();
+    let result = null;
+    let error = '';
+    if (aiReady) {
+      try {
+        const r = await api.describeMerge({
+          entries: sel.map(({ start, end, description, evidence }) => ({ start, end, description, evidence })),
+          projectId: base.projectId,
+          pickTask: !!base.autoTask,
+        });
+        result = { description: r.description, taskId: r.taskId, ai: true };
+      } catch (e) {
+        error = errMsg(e);
+      }
+    }
+    busy = false;
+    close();
+    if (state.plan !== plan) return; // another day was opened meanwhile
+    if (!result) result = { description: joinedDescription(sel), taskId: null, ai: false };
+    const moved = mergeDrafts(sel, result);
+    render();
+    const done = `Merged ${sel.length} entries into one (${S.fmtDur(sel.reduce((sum, d) => sum + dur(d), 0))}).`;
+    const room = moved ? ` ${plural(moved, 'entry', 'entries')} moved later to make room.` : '';
+    if (result.ai) toast(`${done} AI wrote its description from their descriptions and commits.${room}`);
+    else if (!aiReady) toast(`${done} Their descriptions were joined, since AI is off. Edit it before sending.${room}`);
+    else if (/Gemini (429|500|503|504)\b/.test(error)) toast(`${done} Gemini is busy or out of free requests, so their descriptions were joined. Edit it before sending.${room}`, 'error');
+    else toast(`${done} The AI failed (${error}), so their descriptions were joined. Edit it before sending.${room}`, 'error');
+  }
+
+  paint();
+  modal.replaceChildren(h('div', { class: 'modal-card', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'merge-title' },
+    h('div', { class: 'modal-head' },
+      h('span', { class: 'modal-icon' }, svgIcon(MERGE_ICON, 20)),
+      h('div', { class: 'modal-title' },
+        h('h2', { id: 'merge-title' }, 'Merge entries'),
+        h('p', { class: 'muted' }, aiReady
+          ? 'Pick the entries that are one piece of work. They become one entry, and AI writes its description from their descriptions and commits.'
+          : 'Pick the entries that are one piece of work. They become one entry with their descriptions joined. Turn on AI in Settings to have it written for you.')),
+      h('button', { class: 'btn icon ghost', title: 'Close', onclick: () => close() }, '×')),
+    rows,
+    foot));
+  modal.onclick = (e) => { if (e.target === modal) close(); };
+  modal.hidden = false;
+  document.addEventListener('keydown', onKey);
+  mergeDialog = { close };
 }
 
 // ---------- day view ----------
@@ -501,7 +674,10 @@ function dayHeader() {
       h('button', { class: 'btn icon', title: 'Previous day', onclick: () => goToDate(S.addDays(state.date, -1)) }, '‹'),
       datePickerFor('day', state.date, goToDate, { max: today, today }),
       h('button', { class: 'btn icon', title: 'Next day', disabled: state.date >= today, onclick: () => goToDate(S.addDays(state.date, 1)) }, '›')),
-    h('button', { class: 'btn', disabled: state.loading, onclick: () => loadDay() }, '↻ Scan again'));
+    h('div', { class: 'day-actions' },
+      h('button', { class: 'btn', disabled: !(state.plan && !state.loading && !state.busy && mergeable().length >= 2),
+        title: 'Join entries that are one piece of work into one entry', onclick: openMerge }, svgIcon(MERGE_ICON), 'Merge with AI'),
+      h('button', { class: 'btn', disabled: state.loading, onclick: () => loadDay() }, '↻ Scan again')));
 }
 
 function card(title, body, ...actions) {
@@ -579,17 +755,21 @@ function timeCell(d) {
     d.manual ? h('div', { class: 'duration' }, 'Edited by hand') : null);
 }
 
-function evidenceSummary(d) {
-  if (!d.evidence) return h('span', { class: 'muted small' }, d.manual ? 'Edited' : 'Fills the day');
+// "2 prompts · 1 commit"
+function evidenceText(d) {
   const { prompts, commits } = d.evidence;
   const parts = [];
-  if (prompts.length) parts.push(`${prompts.length} ${prompts.length > 1 ? 'prompts' : 'prompt'}`);
-  if (commits.length) parts.push(`${commits.length} ${commits.length > 1 ? 'commits' : 'commit'}`);
-  if (!parts.length) parts.push('Activity only');
+  if (prompts.length) parts.push(plural(prompts.length, 'prompt', 'prompts'));
+  if (commits.length) parts.push(plural(commits.length, 'commit', 'commits'));
+  return parts.join(' · ') || 'Activity only';
+}
+
+function evidenceSummary(d) {
+  if (!d.evidence) return h('span', { class: 'muted small' }, d.manual ? 'Edited' : 'Fills the day');
   const open = state.open.has(d.id);
   return h('button', { class: `source-btn ${open ? 'open' : ''}`, title: 'Show what this entry is based on',
     onclick: () => { open ? state.open.delete(d.id) : state.open.add(d.id); render(); } },
-  parts.join(' · '), h('span', { class: 'caret' }, open ? '▴' : '▾'));
+  evidenceText(d), h('span', { class: 'caret' }, open ? '▴' : '▾'));
 }
 
 // Grows a textarea to fit its text, so long descriptions are fully visible.

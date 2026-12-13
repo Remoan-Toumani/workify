@@ -62,6 +62,15 @@ function styleExamples(catalog) {
 const MAX_PIECES = 5;
 const MAX_ITEMS = 80;
 
+const activeTasks = (p) => p.tasks.filter((t) => t.status !== 'DONE');
+
+function checkReady(settings) {
+  if (!settings.ai.enabled) throw new Error('AI descriptions are turned off in Settings.');
+  if (!settings.ai.apiKey) throw new Error('Add a Gemini API key in Settings to write descriptions with AI.');
+}
+
+const modelsOf = (settings) => [...new Set([settings.ai.model, settings.ai.fallbackModel].filter(Boolean))];
+
 // What the AI is asked about: a whole session it may split again (the drafts the session
 // was split into without AI), or a single entry it only describes.
 function unitsOf(drafts) {
@@ -117,13 +126,11 @@ function assignItems(items, pieces) {
  * commit subjects are sent. Each result replaces the drafts in `ids` with `parts`.
  */
 async function describeDrafts({ drafts, catalog, settings }) {
-  if (!settings.ai.enabled) throw new Error('AI descriptions are turned off in Settings.');
-  if (!settings.ai.apiKey) throw new Error('Add a Gemini API key in Settings to write descriptions with AI.');
+  checkReady(settings);
   const projects = new Map(catalog.projects.map((p) => [p.id, p]));
   const units = unitsOf(drafts.filter((d) => d.kind === 'work' && d.evidence));
   if (!units.length) return { model: settings.ai.model, results: [] };
 
-  const activeTasks = (p) => p.tasks.filter((t) => t.status !== 'DONE');
   const input = units.map((u, i) => {
     const p = projects.get(u.first.projectId);
     return {
@@ -160,8 +167,7 @@ async function describeDrafts({ drafts, catalog, settings }) {
     '\nSessions:\n' + JSON.stringify(input),
   ].join('\n');
 
-  const models = [...new Set([settings.ai.model, settings.ai.fallbackModel].filter(Boolean))];
-  const { model, answer } = await generate({ apiKey: settings.ai.apiKey, models, prompt });
+  const { model, answer } = await generate({ apiKey: settings.ai.apiKey, models: modelsOf(settings), prompt });
   const list = Array.isArray(answer) ? answer : [];
   const o = settings.sessions;
 
@@ -200,4 +206,55 @@ async function describeDrafts({ drafts, catalog, settings }) {
   return { model, results };
 }
 
-module.exports = { describeDrafts, assignItems };
+const MAX_MERGE_COMMITS = 60;
+const MAX_MERGE_PROMPTS = 40;
+
+/**
+ * Writes one description for entries the user merged into one, from the entries'
+ * descriptions and the commits made during them. Prompts are sent only when there is no
+ * commit at all. With `pickTask`, it also picks the project task that fits best.
+ * Returns { model, description, taskId } (taskId is null when the AI found none).
+ */
+async function describeMerge({ entries, projectId, pickTask, catalog, settings }) {
+  checkReady(settings);
+  const project = catalog.projects.find((p) => p.id === projectId);
+  const tasks = pickTask && project ? activeTasks(project) : [];
+  const seen = new Set();
+  const commits = entries.flatMap((e) => (e.evidence ? e.evidence.commits : []))
+    .sort((a, b) => a.time - b.time)
+    .filter((c) => !seen.has(c.text) && seen.add(c.text));
+  const prompts = commits.length ? [] : entries.flatMap((e) => (e.evidence ? e.evidence.prompts : [])).sort((a, b) => a.time - b.time);
+  const input = {
+    project: project ? project.name : '',
+    tasks: tasks.length ? tasks.map((t) => ({ id: t.id, name: t.name })) : undefined,
+    entries: entries.map((e) => ({ from: S.hhmm(e.start), to: S.hhmm(e.end), description: oneLine(e.description || '', 200) })),
+    commits: commits.slice(-MAX_MERGE_COMMITS).map((c) => ({ at: S.hhmm(c.time), text: c.text.slice(0, 220) })),
+    prompts: prompts.length ? prompts.slice(-MAX_MERGE_PROMPTS).map((p) => ({ at: S.hhmm(p.time), text: p.text.slice(0, 220) })) : undefined,
+  };
+
+  const examples = styleExamples(catalog);
+  const prompt = [
+    'You fill in Clockify time entries for a software developer.',
+    'The developer merged the time entries below into ONE entry because they are one piece of work.',
+    'Write the description of the merged entry from the entries\' descriptions and the git commits made during them.',
+    input.prompts ? 'There are no commits, so the prompts the developer sent to AI coding tools are listed instead.' : null,
+    '',
+    '- 4 to 14 words, in English, about the feature or fix that was done.',
+    '- Cover all of the work: name the shared feature when there is one, otherwise join the main parts briefly.',
+    '- Do not repeat the same work twice. Leave out housekeeping like merges, stash or pushing.',
+    '- No file paths, no secrets, no quotes, no trailing period.',
+    tasks.length ? '- Pick the taskId from "tasks" that best fits the merged work, or null if none fits.' : null,
+    '',
+    `Reply with JSON only: {"description": string${tasks.length ? ', "taskId": string | null' : ''}}`,
+    examples.length ? '\nThe developer writes descriptions like these:\n' + examples.map((e) => `- ${e}`).join('\n') : null,
+    '\nMerged entries:\n' + JSON.stringify(input),
+  ].filter((line) => line !== null).join('\n');
+
+  const { model, answer } = await generate({ apiKey: settings.ai.apiKey, models: modelsOf(settings), prompt });
+  const a = Array.isArray(answer) ? answer[0] : answer;
+  const description = a && typeof a.description === 'string' ? oneLine(a.description, 200) : '';
+  if (!description) throw new Error(`${model} did not return a description.`);
+  return { model, description, taskId: a && tasks.some((t) => t.id === a.taskId) ? a.taskId : null };
+}
+
+module.exports = { describeDrafts, describeMerge, assignItems };

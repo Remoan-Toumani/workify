@@ -5,7 +5,7 @@ const path = require('path');
 const store = require('./store');
 const { Clockify, loadCatalog, findWaitingTask, inferDefaultTags, toEntry } = require('../core/clockify');
 const { planDay, pushDrafts, entryBody } = require('../core/planner');
-const { describeDrafts } = require('../core/ai');
+const { describeDrafts, describeMerge } = require('../core/ai');
 const { detectFolders } = require('../core/detect');
 const S = require('../core/shared');
 const { createUpdater } = require('./updater');
@@ -109,10 +109,15 @@ function registerIpc() {
 
   ipcMain.handle('plan:describe', async (_e, drafts) => describeDrafts({ drafts, catalog: await getCatalog(), settings }));
 
+  ipcMain.handle('plan:merge', async (_e, req) => describeMerge({ ...req, catalog: await getCatalog(), settings }));
+
   ipcMain.handle('plan:push', async (_e, drafts) => {
     const cat = await getCatalog();
     const results = await pushDrafts({ drafts, clockify: client(), workspaceId: cat.workspaceId });
-    store.recordPushed(results);
+    // A merged entry stands for the entries it was made from: record those as sent too,
+    // so scanning the day again does not offer them a second time.
+    const mergedFrom = new Map(drafts.map((d) => [d.id, d.mergedIds || []]));
+    store.recordPushed([...results, ...results.flatMap((r) => mergedFrom.get(r.id).map((id) => ({ ...r, id })))]);
     return results;
   });
 

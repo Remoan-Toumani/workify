@@ -256,3 +256,48 @@ test('fixing overlaps moves entries later and keeps every duration', () => {
   const moved = S.removeOverlaps({ blocks: [{ start: hm(10, 30), end: hm(11, 0) }], fixed });
   assert.deepStrictEqual([S.hhmm(moved[0].start), S.hhmm(moved[0].end)], ['11:00', '11:30']);
 });
+
+test('merging entries asks the AI for one description from their descriptions and commits', async () => {
+  const { describeMerge } = require('../src/core/ai');
+  const ev = (items) => SPLIT.toEvidence(items);
+  const entries = [
+    { start: hm(13, 55), end: hm(14, 25), description: 'Treat apartment IDs differing only in case as duplicates',
+      evidence: ev([p(14, 0, 'ids in other case count as duplicates'), c(14, 20, 'fix(zone-viewer): case-insensitive apartment ids')]) },
+    { start: hm(14, 25), end: hm(15, 0), description: 'Update apartment feature value validation rules',
+      evidence: ev([p(14, 30, 'validation of feature values'), c(14, 55, 'fix(zone-viewer): case-insensitive apartment ids')]) },
+  ];
+  const catalog = { projects: [{ id: 'p1', name: 'KeyFinder', tasks: [{ id: 't1', name: 'Projects', status: 'ACTIVE' }, { id: 't2', name: 'Web content', status: 'ACTIVE' }] }], recent: [] };
+  const settings = { ai: { enabled: true, apiKey: 'test', model: 'm' } };
+  const realFetch = global.fetch;
+  let sent = '';
+  const reply = (answer) => async (_url, req) => {
+    sent = JSON.parse(req.body).contents[0].parts[0].text;
+    return { ok: true, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(answer) }] } }] }) };
+  };
+  try {
+    global.fetch = reply({ description: 'Apartment validation: case-insensitive IDs and feature values', taskId: 't1' });
+    const r = await describeMerge({ entries, projectId: 'p1', pickTask: true, catalog, settings });
+    assert.deepStrictEqual(r, { model: 'm', description: 'Apartment validation: case-insensitive IDs and feature values', taskId: 't1' });
+    const input = JSON.parse(sent.slice(sent.indexOf('Merged entries:') + 'Merged entries:'.length));
+    assert.deepStrictEqual(input.entries.map((e) => e.description), entries.map((e) => e.description));
+    assert.strictEqual(input.commits.length, 1, 'the same commit is sent once');
+    assert.strictEqual(input.prompts, undefined, 'prompts are left out when there are commits');
+    assert.deepStrictEqual(input.tasks.map((t) => t.id), ['t1', 't2']);
+
+    // A task the project does not have is dropped; without pickTask no tasks are offered.
+    global.fetch = reply({ description: 'Apartment validation', taskId: 'nope' });
+    assert.strictEqual((await describeMerge({ entries, projectId: 'p1', pickTask: true, catalog, settings })).taskId, null);
+    await describeMerge({ entries, projectId: 'p1', pickTask: false, catalog, settings });
+    assert.ok(!sent.includes('"tasks"'));
+
+    // Without commits, the prompts are sent instead.
+    const noCommits = entries.map((e) => ({ ...e, evidence: { ...e.evidence, commits: [] } }));
+    await describeMerge({ entries: noCommits, projectId: 'p1', pickTask: false, catalog, settings });
+    assert.strictEqual(JSON.parse(sent.slice(sent.indexOf('Merged entries:') + 15)).prompts.length, 2);
+
+    global.fetch = reply({ description: '' });
+    await assert.rejects(describeMerge({ entries, projectId: 'p1', pickTask: false, catalog, settings }), /did not return a description/);
+  } finally {
+    global.fetch = realFetch;
+  }
+});

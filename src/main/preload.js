@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('api', {
   getCatalog: (refresh) => ipcRenderer.invoke('catalog:get', { refresh: !!refresh }),
   planDay: (date) => ipcRenderer.invoke('plan:day', date),
   describe: (drafts) => ipcRenderer.invoke('plan:describe', drafts),
+  describeMerge: (req) => ipcRenderer.invoke('plan:merge', req),
   push: (drafts) => ipcRenderer.invoke('plan:push', drafts),
   listEntries: (page, pageSize) => ipcRenderer.invoke('entries:list', { page, pageSize }),
   createEntry: (entry) => ipcRenderer.invoke('entries:create', entry),

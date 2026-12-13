@@ -111,7 +111,8 @@ All file access, network calls and secrets stay in the main process. The rendere
 | `catalog:get` | `getCatalog(refresh)` | User, workspaces, projects with tasks, tags, recent entries (cached) |
 | `plan:day` | `planDay(date)` | Builds the drafts for a logical day |
 | `plan:describe` | `describe(drafts)` | Gemini split, descriptions and task picks → `{ model, results: [{ ids, parts }] }` |
-| `plan:push` | `push(drafts)` | Creates the entries in Clockify and records them in the ledger |
+| `plan:merge` | `describeMerge(req)` | One description (and task) for entries being merged → `{ model, description, taskId }` |
+| `plan:push` | `push(drafts)` | Creates the entries in Clockify and records them in the ledger (a merged entry also records the ids it was made from) |
 | `entries:list` | `listEntries(page, size)` | One page of your Clockify entries, newest first |
 | `entries:create` | `createEntry(entry)` | Creates one manual entry |
 | `entries:delete` | `deleteEntry(id)` | Deletes an entry in Clockify |
@@ -172,7 +173,7 @@ Git's own stash commits (`index on …`, `untracked files on …`, `WIP on …`)
 
 | Field | Meaning |
 |---|---|
-| `id` | `projectKey|start` for work (`…#k` for the parts of a split session), `waiting|date` for waiting. Also the ledger key. |
+| `id` | `projectKey|start` for work (`…#k` for the parts of a split session, the source ids joined with `+` for a merged entry), `waiting|date` for waiting. Also the ledger key. |
 | `sessionId` | `projectKey|start` of the session the draft comes from. Parts of one session share it. |
 | `kind` | `work` or `waiting` |
 | `projectPath`, `folderName` | The project folder |
@@ -186,7 +187,7 @@ Git's own stash commits (`index on …`, `untracked files on …`, `WIP on …`)
 | `inClockify` | Already sent (ledger) or ≥ 50 % covered by entries in Clockify |
 | `evidence` | `{ prompts: [{time, source, text}], commits: [{time, hash, text}], activity }`. Text is redacted and cut to one line. |
 
-The renderer adds UI flags: `userEdited` (description typed by hand, AI leaves it alone), `touched` (anything changed by hand: description, times, project, task, tick; the AI no longer splits that session again), `ai`, `manual` (waiting times edited by hand), `userUnchecked`. Changing the project of one part changes it for every part of the session with the same project.
+The renderer adds `mergedIds` to an entry made with **Merge with AI**: the ids of the entries it replaced, recorded in the ledger with it. It also adds UI flags: `userEdited` (description typed by hand, AI leaves it alone), `touched` (anything changed by hand: description, times, project, task, tick; the AI no longer splits that session again), `ai`, `manual` (waiting times edited by hand), `userUnchecked`. Changing the project of one part changes it for every part of the session with the same project.
 
 ### Choosing project, task and description (`match.js`)
 
@@ -206,7 +207,7 @@ The renderer runs the same function (`recalcWaiting`) on every change: tick, tim
 
 ### Sending
 
-`pushDrafts()` sends the ticked drafts one by one with `entryBody()`, which checks that there is a project and that end > start. The ids that succeed go into `ledger.json`. Before sending, the renderer refuses ticked drafts that have no project or end before they start, and its confirmation dialog warns about entries that overlap.
+`pushDrafts()` sends the ticked drafts one by one with `entryBody()`, which checks that there is a project and that end > start. The ids that succeed go into `ledger.json`, and for a merged entry its `mergedIds` too, so scanning the day again does not offer its parts as new work (a merge of entries far apart would otherwise leave a part less than 50 % covered). Before sending, the renderer refuses ticked drafts that have no project or end before they start, and its confirmation dialog warns about entries that overlap.
 
 ## Data sources
 
@@ -274,6 +275,14 @@ Older Cursor versions have no `composerHeaders` table and keep `conversation[]` 
 - **Models**: `settings.ai.model` (default `gemini-flash-latest`), then `settings.ai.fallbackModel` (default `gemini-flash-lite-latest`). Each model gets 2 attempts 1.5 s apart. A busy model, a rate limit, a network error or an unreadable answer moves on to the next model; 404 skips the model at once. 400, 401 and 403 stop right away.
 - The renderer tells you when the fallback model wrote the descriptions, and never overwrites a description you typed. When every model is busy or out of free requests, it says so and the split by commits stays.
 
+### Merging entries (`describeMerge`)
+
+**Merge with AI**, next to Scan again on the Day page, opens a dialog listing the work entries not yet in Clockify (ticked or not). You pick two or more that are one piece of work.
+
+- The request sends the project name, each entry's time and current description (so your own edits count), the commits made during them in time order with repeats removed (up to 60), and the project's active tasks when the longest entry's task is not fixed by a mapping. Prompts (up to 40) are sent only when there is no commit at all. Answer: `{ description, taskId|null }`; a task the project does not have becomes `null`.
+- `mergeDrafts` in the renderer replaces the picked entries with one: it starts where the first starts and lasts as long as all of them together, so the time logged does not change. The longest entry gives the project, task (unless the AI picked one), folder and tick; tags are joined, evidence is combined. It is marked `touched` and `userEdited`, so **Write descriptions with AI** leaves it alone. If it now covers ticked entries that were between the picked ones, `settleOverlaps` (the same code as Fix times) moves them later.
+- Without AI (off, no key, busy or failing), the merge still happens and the description is the entries' descriptions joined with `;`, with a toast asking you to edit it.
+
 ## Main process
 
 `src/main/main.js`, in startup order:
@@ -339,7 +348,7 @@ Popovers stop click propagation. A document-level click or Escape closes any ope
 
 ### Views
 
-- **Day** (`renderDay`): header with date navigation, summary (work, waiting, already in Clockify, total, and a target band for the min–max range), warnings, the drafts table (colour edge per project, time / duration, project / task, description textarea, tags, evidence), entries already in Clockify, and a sticky action bar ("Write descriptions with AI", "Send").
+- **Day** (`renderDay`): header with date navigation, **Merge with AI** (`openMerge`, a dialog in `#modal`) and Scan again, summary (work, waiting, already in Clockify, total, and a target band for the min–max range), warnings, the drafts table (colour edge per project, time / duration, project / task, description textarea, tags, evidence), entries already in Clockify, and a sticky action bar ("Write descriptions with AI", "Send").
 - **Tracker** (`renderTracker`): the manual entry bar (description, project picker, tags, start–end, date, duration, Add), then history grouped by week and day with totals, "Use again" and delete on each row, and Newer / Older paging (50 per page). An end time before the start means the next day.
 - **Settings** (`renderSettings`): Clockify, waiting task, tags, your day, session rules, sources, project folders (mapping table and detection), excluded folders, Gemini, reminder and startup. It edits `state.form` and saves on "Save settings".
 
